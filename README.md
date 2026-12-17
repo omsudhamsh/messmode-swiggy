@@ -67,8 +67,3 @@ Environment variables (`backend/.env`):
     MONGODB_URI=<your Atlas connection string>
     MCP_MODE=fixture   # or "live"
 
-## Notes
-
-- The repository must stay private. The competition rules restrict public sharing of submissions.
-- Taste profiles are stored per user and are not shared with the hostel.
-- Hostel menus are shared within the hostel. Student taste data is not.
