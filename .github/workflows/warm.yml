@@ -1,0 +1,38 @@
+name: Warm ping (demo window)
+
+# Every 10 minutes, 08:00-23:00 IST = 02:30-17:30 UTC, 15-22 Dec (UTC days 15-22).
+# Keeps the free Render instance awake during the build/demo window.
+on:
+  schedule:
+    - cron: "*/10 2-17 15-22 12 *"
+  workflow_dispatch:
+
+jobs:
+  warm:
+    name: Ping /internal/jobs/warm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Warm the API
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${API_BASE_URL:-}" ]; then
+            echo "API_BASE_URL repo variable not set yet; skipping warm ping."
+            exit 0
+          fi
+          url="${API_BASE_URL%/}/internal/jobs/warm"
+          for attempt in 1 2 3; do
+            code=$(curl -sS -o warm.json -w "%{http_code}" -X POST "$url" \
+              -H "X-Cron-Secret: ${CRON_SECRET:-}" \
+              --max-time 60 || echo "000")
+            echo "attempt ${attempt}: HTTP ${code}"
+            if [ "$code" = "200" ]; then
+              cat warm.json; echo
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Warm ping failed after 3 attempts"
+          exit 1

@@ -1,0 +1,92 @@
+{
+  "restaurants": {
+    "rest_sri_sai": {"name": "Sri Sai Tiffins", "rating": 4.2, "diet": "veg", "area": "Campus Gate"},
+    "rest_roll_theory": {"name": "Roll Theory", "rating": 4.3, "diet": "veg", "area": "Main Road"},
+    "rest_annapurna": {"name": "Annapurna Mini Meals", "rating": 4.6, "diet": "veg", "area": "Campus Gate"},
+    "rest_bowl_co": {"name": "Bowl Co.", "rating": 3.8, "diet": "veg", "area": "Main Road"},
+    "rest_biryani_junction": {"name": "Biryani Junction", "rating": 4.4, "diet": "both", "area": "Main Road"},
+    "rest_campus_grill": {"name": "Campus Grill", "rating": 4.1, "diet": "nonveg", "area": "Campus Gate"}
+  },
+  "meals": [
+    {
+      "id": "meal_fried_rice",
+      "restaurant_id": "rest_sri_sai",
+      "name": "Fried Rice + Manchurian",
+      "price": 99,
+      "eta_min": 22,
+      "rating": 4.2,
+      "diet": "veg",
+      "tags": ["chinese", "rice"]
+    },
+    {
+      "id": "meal_mini_thali",
+      "restaurant_id": "rest_annapurna",
+      "name": "Mini Thali + Curd Rice",
+      "price": 109,
+      "eta_min": 24,
+      "rating": 4.6,
+      "diet": "veg",
+      "tags": ["thali", "south indian"]
+    },
+    {
+      "id": "meal_paneer_roll",
+      "restaurant_id": "rest_roll_theory",
+      "name": "Paneer Kathi Roll",
+      "price": 115,
+      "eta_min": 16,
+      "rating": 4.3,
+      "diet": "veg",
+      "tags": ["roll", "snack"]
+    },
+    {
+      "id": "meal_curd_rice_combo",
+      "restaurant_id": "rest_bowl_co",
+      "name": "Curd Rice + Lemon Rice Combo",
+      "price": 101,
+      "eta_min": 36,
+      "rating": 3.8,
+      "diet": "veg",
+      "tags": ["rice", "combo"]
+    },
+    {
+      "id": "meal_veg_biryani",
+      "restaurant_id": "rest_biryani_junction",
+      "name": "Veg Dum Biryani",
+      "price": 129,
+      "eta_min": 28,
+      "rating": 4.4,
+      "diet": "veg",
+      "tags": ["biryani"]
+    },
+    {
+      "id": "meal_chicken_biryani",
+      "restaurant_id": "rest_biryani_junction",
+      "name": "Chicken Dum Biryani",
+      "price": 149,
+      "eta_min": 30,
+      "rating": 4.5,
+      "diet": "nonveg",
+      "tags": ["biryani"]
+    },
+    {
+      "id": "meal_chicken_roll",
+      "restaurant_id": "rest_campus_grill",
+      "name": "Chicken Kathi Roll",
+      "price": 119,
+      "eta_min": 20,
+      "rating": 4.2,
+      "diet": "nonveg",
+      "tags": ["roll"]
+    },
+    {
+      "id": "meal_egg_bowl",
+      "restaurant_id": "rest_campus_grill",
+      "name": "Egg Curry Rice Bowl",
+      "price": 112,
+      "eta_min": 25,
+      "rating": 4.0,
+      "diet": "nonveg",
+      "tags": ["rice", "egg"]
+    }
+  ]
+}

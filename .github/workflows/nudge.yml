@@ -1,0 +1,67 @@
+name: Nudge job (90 minutes before 19:00 IST dinner)
+
+# 17:30 IST = 12:00 UTC. GitHub Actions cron runs in UTC.
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Service date override (YYYY-MM-DD, IST). Leave empty for today."
+        required: false
+        type: string
+      slot:
+        description: "Meal slot"
+        required: false
+        default: dinner
+        type: choice
+        options: [dinner, lunch]
+
+concurrency:
+  group: nudge-job
+  cancel-in-progress: false
+
+jobs:
+  nudge:
+    name: Run nudge job
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call /internal/jobs/nudge
+        env:
+          API_BASE_URL: ${{ vars.API_BASE_URL || secrets.API_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          JOB_DATE: ${{ inputs.date }}
+          JOB_SLOT: ${{ inputs.slot || 'dinner' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${API_BASE_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::API_BASE_URL (repo variable) and CRON_SECRET (secret) must be set."
+            exit 1
+          fi
+          url="${API_BASE_URL%/}/internal/jobs/nudge?slot=${JOB_SLOT}"
+          if [ -n "${JOB_DATE:-}" ]; then
+            url="${url}&date=${JOB_DATE}"
+          fi
+          echo "POST ${url}"
+          http_code=$(curl -sS -o response.json -w "%{http_code}" -X POST "$url" \
+            -H "X-Cron-Secret: ${CRON_SECRET}" \
+            -H "Accept: application/json" \
+            --max-time 90)
+          cat response.json
+          echo
+          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
+            echo "::error::Nudge job failed with HTTP ${http_code}"
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          body = json.load(open("response.json"))
+          stats = body.get("stats", {})
+          if stats.get("errors", 0):
+              print(f"::warning::{stats['errors']} per-user errors during nudge job")
+          print(
+              f"nudged={stats.get('nudged')} holdout={stats.get('holdout')} "
+              f"already_nudged={stats.get('already_nudged')} unmatched={stats.get('unmatched')} "
+              f"insufficient_options={stats.get('insufficient_options')}"
+          )
+          PY
