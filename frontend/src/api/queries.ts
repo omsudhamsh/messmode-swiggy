@@ -105,7 +105,7 @@ export function useColleges(q: string, enabled = true) {
   return useQuery({
     queryKey: qk.colleges(query),
     queryFn: () => api<{ items: College[] }>("/v1/colleges", { query: { q: query } }).then((r) => r.items),
-    enabled: enabled && query.length >= 2,
+    enabled: enabled && query.length >= 1,
     staleTime: 5 * 60_000,
   });
 }

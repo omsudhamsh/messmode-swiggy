@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from functools import lru_cache
+from heapq import nsmallest
 from pathlib import Path
 from typing import TypedDict
 
@@ -65,27 +66,61 @@ def _college_by_id() -> dict[str, CollegeRecord]:
     return {college["id"]: college for college in all_colleges()}
 
 
+@lru_cache(maxsize=1)
+def _college_search_index() -> tuple[tuple[str, str, str, CollegeRecord], ...]:
+    return tuple(
+        (
+            college["name"].casefold(),
+            " ".join((college["name"], college["address"], college["district"], college["state"])).casefold(),
+            college["state"].casefold(),
+            college,
+        )
+        for college in all_colleges()
+    )
+
+
+@lru_cache(maxsize=1)
+def _single_character_results() -> dict[str, tuple[CollegeRecord, ...]]:
+    buckets: dict[str, list[tuple[int, str, str, CollegeRecord]]] = {}
+    for name, searchable, state, college in _college_search_index():
+        for character in set(searchable):
+            if not character.isascii() or not character.isalnum():
+                continue
+            rank = 0 if name.startswith(character) else 1 if character in name else 2
+            buckets.setdefault(character, []).append((rank, name, state, college))
+
+    return {
+        character: tuple(
+            item[3]
+            for item in nsmallest(50, matches, key=lambda result: result[:3])
+        )
+        for character, matches in buckets.items()
+    }
+
+
 def get_college(college_id: str | None) -> CollegeRecord | None:
     if not college_id:
         return None
     return _college_by_id().get(college_id)
 
 
+def warm_college_search() -> None:
+    _single_character_results()
+
+
 def search_colleges(query: str, limit: int = 20) -> list[CollegeRecord]:
     normalized = query.strip().casefold()
-    if len(normalized) < 2:
+    if not normalized:
         return []
+    if len(normalized) == 1 and normalized.isascii() and normalized.isalnum() and limit <= 50:
+        return list(_single_character_results().get(normalized, ())[:limit])
 
-    matches: list[tuple[int, CollegeRecord]] = []
-    for college in all_colleges():
-        name = college["name"].casefold()
-        searchable = " ".join(
-            (college["name"], college["address"], college["district"], college["state"])
-        ).casefold()
+    matches: list[tuple[int, str, str, CollegeRecord]] = []
+    for name, searchable, state, college in _college_search_index():
         if normalized in name:
-            matches.append((0 if name.startswith(normalized) else 1, college))
+            matches.append((0 if name.startswith(normalized) else 1, name, state, college))
         elif normalized in searchable:
-            matches.append((2, college))
+            matches.append((2, name, state, college))
 
-    matches.sort(key=lambda result: (result[0], result[1]["name"].casefold(), result[1]["state"].casefold()))
-    return [college for _, college in matches[:limit]]
+    best_matches = nsmallest(limit, matches, key=lambda result: result[:3])
+    return [college for _, _, _, college in best_matches]

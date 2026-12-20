@@ -4,10 +4,8 @@ import { useNavigate } from "react-router-dom";
 
 import { errorMessage } from "@/api/client";
 import { useColleges, useSession, useUpdateMe } from "@/api/queries";
-import { ErrorState } from "@/components/feedback/States";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
-import { Skeleton } from "@/components/ui/Skeleton";
 import { cn } from "@/lib/cn";
 import { postLoginRoute } from "@/lib/session";
 import { OnboardingShell } from "./OnboardingShell";
@@ -18,12 +16,16 @@ export default function CollegeStep() {
   const updateMe = useUpdateMe();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<string | null>(session.data?.user.college_id ?? null);
+  const [selectedName, setSelectedName] = useState(session.data?.user.college_name ?? "");
   const [error, setError] = useState<string | null>(null);
   const colleges = useColleges(query, session.isSuccess);
 
   useEffect(() => {
-    if (session.data?.user.college_id) setSelected(session.data.user.college_id);
-  }, [session.data?.user.college_id]);
+    if (session.data?.user.college_id) {
+      setSelected(session.data.user.college_id);
+      setSelectedName(session.data.user.college_name ?? "");
+    }
+  }, [session.data?.user.college_id, session.data?.user.college_name]);
 
   async function save() {
     if (!selected) {
@@ -48,87 +50,92 @@ export default function CollegeStep() {
       subtitle="This sets your campus name and helps us show the right mess options."
       canGoBack={false}
     >
-      <Input
-        label="Search the AICTE directory"
-        id="college-search"
-        type="search"
-        autoComplete="off"
-        placeholder="College, district or state"
-        value={query}
-        onChange={(event) => {
-          setQuery(event.target.value);
-          setError(null);
-        }}
-      />
+      <div className="relative z-20">
+        <Input
+          label="Search the AICTE directory"
+          id="college-search"
+          type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="college-search-results"
+          aria-expanded={query.trim().length > 0}
+          autoComplete="off"
+          placeholder="College, district or state"
+          value={query}
+          hint={
+            query.trim()
+              ? "Results update as you type."
+              : selectedName
+                ? `Selected: ${selectedName}`
+                : "Type a letter to search."
+          }
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setError(null);
+          }}
+        />
+        {query.trim().length > 0 ? (
+          <div
+            id="college-search-results"
+            role="listbox"
+            aria-label="College search results"
+            className="absolute inset-x-0 top-full mt-2 max-h-64 overflow-y-auto rounded-card border border-line bg-surface p-1 shadow-lg"
+          >
+            {colleges.isLoading ? (
+              <p className="px-3 py-2 text-sm text-muted" role="status">Searching colleges…</p>
+            ) : colleges.isError ? (
+              <div className="px-3 py-2">
+                <p className="text-sm text-danger" role="alert">{errorMessage(colleges.error)}</p>
+                <button
+                  type="button"
+                  className="mt-2 text-sm font-semibold text-orange-deep underline"
+                  onClick={() => void colleges.refetch()}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : colleges.data?.length ? (
+              colleges.data.map((college) => (
+                <button
+                  key={college.id}
+                  type="button"
+                  role="option"
+                  aria-selected={college.id === selected}
+                  onClick={() => {
+                    setSelected(college.id);
+                    setSelectedName(college.name);
+                    setQuery("");
+                    setError(null);
+                  }}
+                  className={cn(
+                    "flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left hover:bg-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange",
+                    college.id === selected && "bg-orange-soft",
+                  )}
+                >
+                  <Building2 className="size-4 shrink-0 text-orange-deep" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold text-ink">{college.name}</span>
+                    <span className="block truncate text-[11px] text-muted">
+                      {[college.district, college.state].filter(Boolean).join(", ")}
+                    </span>
+                  </span>
+                  {college.id === selected ? <CheckCircle2 className="size-4 text-orange" aria-hidden="true" /> : null}
+                </button>
+              ))
+            ) : (
+              <p className="px-3 py-2 text-sm text-muted">
+                No matches found. Try the college name, district or state.
+              </p>
+            )}
+          </div>
+        ) : null}
+      </div>
 
       {error ? (
         <p role="alert" className="mt-3 rounded-control bg-danger-soft px-3.5 py-2.5 text-[13px] text-danger">
           {error}
         </p>
       ) : null}
-
-      <div className="mt-4 min-h-48">
-        {query.trim().length < 2 ? (
-          <p className="rounded-card border border-dashed border-line bg-surface/70 p-4 text-sm text-muted">
-            Type at least two characters to search.
-          </p>
-        ) : colleges.isLoading ? (
-          <div className="space-y-2.5" aria-busy="true">
-            <Skeleton className="h-[76px] w-full" />
-            <Skeleton className="h-[76px] w-full" />
-            <Skeleton className="h-[76px] w-full" />
-          </div>
-        ) : colleges.isError ? (
-          <ErrorState
-            title="Couldn't search colleges"
-            message={errorMessage(colleges.error)}
-            onRetry={() => void colleges.refetch()}
-          />
-        ) : colleges.data?.length ? (
-          <ul className="space-y-2.5" aria-label="College search results">
-            {colleges.data.map((college) => {
-              const active = college.id === selected;
-              return (
-                <li key={college.id}>
-                  <button
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => {
-                      setSelected(college.id);
-                      setError(null);
-                    }}
-                    className={cn(
-                      "flex min-h-[76px] w-full items-center gap-3 rounded-card border bg-surface p-3.5 text-left transition-colors",
-                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange",
-                      active ? "border-orange shadow-[0_0_0_1px_rgba(238,90,18,0.28)]" : "border-line hover:border-ink/25",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "flex size-10 shrink-0 items-center justify-center rounded-2xl",
-                        active ? "bg-orange-soft text-orange-deep" : "bg-ink/[0.06] text-ink-2",
-                      )}
-                    >
-                      <Building2 className="size-[18px]" aria-hidden="true" />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-[13px] font-semibold leading-snug text-ink">{college.name}</span>
-                      <span className="mt-1 block text-[11.5px] text-muted">
-                        {[college.district, college.state].filter(Boolean).join(", ")}
-                      </span>
-                    </span>
-                    {active ? <CheckCircle2 className="size-5 shrink-0 text-orange" aria-hidden="true" /> : null}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="rounded-card border border-dashed border-line bg-surface/70 p-4 text-sm text-muted">
-            No matches found. Try the official college name, district or state.
-          </p>
-        )}
-      </div>
 
       <p className="mt-3 text-[11.5px] leading-relaxed text-muted">
         Directory entries are based on AICTE dashboard disclosures and may not cover every institution. College

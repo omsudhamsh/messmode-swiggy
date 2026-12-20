@@ -12,7 +12,7 @@ router = APIRouter(prefix="/v1/colleges", tags=["colleges"])
 
 @router.get("", response_model=CollegesOut)
 async def list_colleges(
-    q: str = Query(min_length=2, max_length=80),
+    q: str = Query(min_length=1, max_length=80),
     limit: int = Query(default=20, ge=1, le=50),
     _: User = Depends(get_current_user),
 ) -> CollegesOut:

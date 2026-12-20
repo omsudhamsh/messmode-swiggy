@@ -225,7 +225,11 @@ def test_dev_login_bootstrap_and_full_onboarding_journey(client) -> None:
 
 def test_college_search_and_invalid_selection(client) -> None:
     headers = auth_headers(client)
-    assert client.get("/v1/colleges", headers=headers, params={"q": "x"}).status_code == 422
+    assert client.get("/v1/colleges", headers=headers, params={"q": ""}).status_code == 422
+    single_letter = client.get("/v1/colleges", headers=headers, params={"q": "C"})
+    assert single_letter.status_code == 200
+    assert 0 < len(single_letter.json()["items"]) <= 20
+
     response = client.get("/v1/colleges", headers=headers, params={"q": "CMR Engineering College"})
     assert response.status_code == 200
     assert any(item["name"] == "CMR ENGINEERING COLLEGE" for item in response.json()["items"])

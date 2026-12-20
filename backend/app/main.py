@@ -16,6 +16,7 @@ from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError, app_error_handler, error_body, validation_error_handler
 from app.db.session import init_models, make_engine, make_sessionmaker
+from app.services.colleges import warm_college_search
 
 logger = logging.getLogger("messmode.api")
 
@@ -39,6 +40,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):  # type: ignore[no-untyped-def]
         if settings.auto_create_tables:
             await init_models(engine)
+        warm_college_search()
         yield
         await engine.dispose()
 

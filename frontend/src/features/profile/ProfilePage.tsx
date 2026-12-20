@@ -32,6 +32,7 @@ export default function ProfilePage() {
   const [notifyOptIn, setNotifyOptIn] = useState(false);
   const [collegeId, setCollegeId] = useState("");
   const [collegeQuery, setCollegeQuery] = useState("");
+  const [selectedCollegeName, setSelectedCollegeName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [signOutError, setSignOutError] = useState<string | null>(null);
   const colleges = useColleges(collegeQuery, Boolean(token));
@@ -44,6 +45,7 @@ export default function ProfilePage() {
     setDiet(user.diet as "any" | "veg" | "nonveg");
     setNotifyOptIn(user.notify_opt_in);
     setCollegeId(user.college_id ?? "");
+    setSelectedCollegeName(user.college_name ?? "");
   }, [session.data?.user]);
 
   async function save() {
@@ -138,14 +140,27 @@ export default function ProfilePage() {
                 <Input
                   id="college-search"
                   type="search"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-controls="profile-college-results"
+                  aria-expanded={collegeQuery.trim().length > 0}
                   autoComplete="off"
                   placeholder={user.college_name ?? "Search the college directory"}
                   value={collegeQuery}
                   onChange={(event) => setCollegeQuery(event.target.value)}
-                  hint={user.college_name ? `Selected: ${user.college_name}` : "Search by name, district or state."}
+                  hint={
+                    selectedCollegeName
+                      ? `Selected: ${selectedCollegeName}`
+                      : "Type a letter, district or state to search."
+                  }
                 />
-                {collegeQuery.trim().length >= 2 ? (
-                  <div className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-control border border-line bg-cream/60 p-1">
+                {collegeQuery.trim().length > 0 ? (
+                  <div
+                    id="profile-college-results"
+                    role="listbox"
+                    aria-label="College search results"
+                    className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-control border border-line bg-cream/60 p-1"
+                  >
                     {colleges.isLoading ? (
                       <p className="px-3 py-2 text-sm text-muted" role="status">Searching…</p>
                     ) : colleges.isError ? (
@@ -155,9 +170,11 @@ export default function ProfilePage() {
                         <button
                           key={college.id}
                           type="button"
-                          aria-pressed={college.id === collegeId}
+                          role="option"
+                          aria-selected={college.id === collegeId}
                           onClick={() => {
                             setCollegeId(college.id);
+                            setSelectedCollegeName(college.name);
                             setCollegeQuery("");
                             setError(null);
                           }}
