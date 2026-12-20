@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { useToken } from "@/lib/auth-store";
+import { validateInstitutionalEmail } from "@/lib/institutional-email";
 import { postLoginRoute } from "@/lib/session";
 
 const clerkConfigured = Boolean(import.meta.env.VITE_CLERK_PUBLISHABLE_KEY?.trim());
@@ -61,12 +62,12 @@ export default function AuthPage() {
 
   async function handleDevSubmit(event: FormEvent) {
     event.preventDefault();
-    const cleaned = email.trim().toLowerCase();
-    if (!cleaned || !cleaned.includes("@")) {
-      setError("Enter the email you use on campus.");
+    const validation = validateInstitutionalEmail(email);
+    if (!validation.valid) {
+      setError(validation.error);
       return;
     }
-    await finishDevSignIn(cleaned);
+    await finishDevSignIn(validation.normalizedEmail);
   }
 
   return (
@@ -141,10 +142,10 @@ export default function AuthPage() {
                     type="email"
                     inputMode="email"
                     autoComplete="email"
-                    placeholder="you@cmrcet.demo"
+                    placeholder="you@college.ac.in"
                     value={email}
                     onChange={(event) => setEmail(event.target.value)}
-                    hint="Local demo mode: any valid email works."
+                    hint="Use your college email ending in .ac.in or .edu.in."
                   />
                   <Button type="submit" size="lg" fullWidth loading={devSignIn.isPending}>
                     Continue
