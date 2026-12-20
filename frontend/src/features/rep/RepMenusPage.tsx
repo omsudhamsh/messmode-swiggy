@@ -162,7 +162,7 @@ export default function RepMenusPage() {
 
   return (
     <div className="min-h-dvh bg-cream">
-      <ConsoleTopBar label={`${session.data?.user.college_name ?? "Your campus"} · Mess rep`} backTo="/" />
+      <ConsoleTopBar label={`${session.data?.user.college_name ?? "Your campus"} · Mess rep`} backTo="/tonight" />
       <main className="mx-auto w-full max-w-3xl space-y-5 px-5 py-6 md:px-8 md:py-8">
         <header>
           <p className="micro text-orange">{session.data?.user.college_name ?? "Your campus"}</p>
