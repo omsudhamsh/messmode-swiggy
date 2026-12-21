@@ -69,11 +69,14 @@ Requirements: Python 3.12 and Node.js 20.9 or later.
 cd backend
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m alembic upgrade head
 .\.venv\Scripts\python.exe -m app.seed
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The backend uses local SQLite, development authentication, and the mock food provider by default. API docs are available at [http://localhost:8000/docs](http://localhost:8000/docs).
+The backend uses local SQLite, development authentication, and the mock food provider by default. API docs are available at [http://localhost:8000/docs](http://localhost:8000/docs). Run `alembic upgrade head` again after pulling schema changes; `auto_create_tables` only creates missing tables and does not alter existing ones.
+
+Demo menus are weekly. On an existing local database, `python -m app.seed --ensure-current-week` adds the published menu for the current week only when it is missing and leaves accounts, Swiggy links, orders, and prior menus untouched. Use `--reset` only when you want to wipe local data.
 
 ### Frontend
 
@@ -87,6 +90,50 @@ npm run dev
 
 The Vite dev server prints the local URL when it starts. Backend and frontend settings are documented in [backend/.env.example](backend/.env.example) and [frontend/.env.example](frontend/.env.example). Keep real credentials in local environment files, not in source control. Clerk Google sign-in and live Swiggy access require their respective dashboard/OAuth configuration.
 
+If the backend runs on another port, set `VITE_API_BASE_URL` in `frontend/.env.local` and keep `API_BASE_URL`, `WEB_BASE_URL`, `SWIGGY_REDIRECT_URI`, and `CORS_ORIGINS` in `backend/.env` on the same origins. Mess Mode remembers the frontend origin that started Swiggy linking and returns there after the callback, so sign-in state stays on the origin you started from (for example `http://localhost:5173` or `http://127.0.0.1:5173`).
+
+## Deploy
+
+The stack deploys cleanly as a Dockerized FastAPI API plus a static Vite PWA.
+
+### Backend (Docker / Render)
+
+`backend/Dockerfile` runs `alembic upgrade head` through `backend/docker-entrypoint.sh` and then Uvicorn on `$PORT`. Point Render (or any Docker host) at `backend/` with health check path `/health`; `/ready` also checks the database.
+
+A fresh database has migrations but no campus mess, dishes, or weekly menu. For the first deploy, set `SEED_DEMO_DATA=true` once so the entrypoint runs `python -m app.seed` after migrations. It seeds the CMRCET (CMR College of Engineering & Technology) Block A hostel, the canonical dish catalog, the current week's published menu, and the demo cohort. The seed is idempotent and skips when the campus already exists, so it never overwrites live data; set `SEED_DEMO_DATA=false` (or remove it) after the first successful boot. To seed manually instead, run `python -m app.seed` against the production `DATABASE_URL` (never pass `--reset` in production). For a mock-only public demo without a rep publishing menus, run `python -m app.seed --ensure-current-week` each week (or redeploy once with `SEED_DEMO_DATA=true`); it only adds the missing published menu for that week and preserves accounts, Swiggy links, orders, and older menus.
+
+Set these environment variables on the host (never commit them):
+
+- **Core:** `APP_ENV=production`, `AUTO_CREATE_TABLES=false`, `DATABASE_URL=postgresql+asyncpg://...`, `API_BASE_URL=https://<api-host>`, `WEB_BASE_URL=https://<web-host>`, `CORS_ORIGINS=https://<web-host>`, `APP_BUILD_SHA=<commit>`, `DEMO_MODE=false`, `DEV_AUTH_ENABLED=false`, `SEED_DEMO_DATA=true` (first boot only).
+- **Auth:** `AUTH_MODE=clerk` (or `dual` while legacy Supabase sessions remain), `CLERK_ISSUER_URL`, `CLERK_JWKS_URL`, `CLERK_SECRET_KEY`; Supabase auth/storage variables if using Supabase.
+- **Secrets:** `TOKEN_ENCRYPTION_KEY` (Fernet key — generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), `INTERNAL_CRON_SECRET` (long random string — generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`).
+- **Swiggy:** `FOOD_PROVIDER=swiggy` (or `mock`), `SWIGGY_REDIRECT_URI=https://<api-host>/v1/integrations/swiggy/callback`, optional `SWIGGY_CLIENT_ID`. Register the production callback with Swiggy and keep the exact URI in sync.
+- **Optional:** `STORAGE_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET`; `GEMINI_API_KEY`; `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; `RESEND_API_KEY`, `EMAIL_FROM`.
+
+Production boots fail fast if `AUTH_MODE=dev`, `DEMO_MODE=true`, `TOKEN_ENCRYPTION_KEY` is missing/invalid, `INTERNAL_CRON_SECRET` is still the dev default, or `CORS_ORIGINS` is empty. The GitHub Actions cron workflows call `/internal/jobs/nudge` and `/internal/jobs/warm` with `X-Cron-Secret`.
+
+On PostgreSQL, the migrations enable row-level security on every application table without adding permissive policies, so Supabase's browser-facing anon/authenticated roles cannot read or write tables directly. Keep `DATABASE_URL` on the table-owner or service-role connection and never ship the service-role key to the frontend.
+
+### Frontend (Vercel)
+
+Import the repository with root directory `frontend`. `frontend/vercel.json` configures the Vite build, SPA rewrites for React Router deep links (including `/profile` and `/onboarding/swiggy`), security headers, and immutable asset caching.
+
+Set these Vercel environment variables:
+
+- `VITE_API_BASE_URL=https://<api-host>` (no trailing slash)
+- `VITE_SITE_URL=https://<web-host>` (used for canonical URLs, Open Graph/Twitter images, `robots.txt`, and `sitemap.xml`; on Vercel the build falls back to `VERCEL_PROJECT_PRODUCTION_URL` if omitted)
+- `VITE_CLERK_PUBLISHABLE_KEY=pk_...` (publishable key only; never put a Clerk secret in the frontend)
+- Optional: `VITE_VAPID_PUBLIC_KEY`, `VITE_DEMO_MODE=0`
+
+SEO is generated at build time: `sitemap.xml` lists the public `/welcome` landing page, `robots.txt` allows only the landing page and its assets while blocking the signed-in app, and the React `SeoManager` keeps per-route titles, descriptions, canonicals, and `noindex` robots meta in sync. The social preview image is `frontend/public/og-image.png`.
+
+### Post-deploy checklist
+
+1. Confirm `GET https://<api-host>/health` and `/ready` return `status=ok/ready`.
+2. Sign in at `https://<web-host>/auth`, finish onboarding, then connect Swiggy. The callback returns to the same origin and Profile shows **Connected** plus a shortcut to tonight's picks.
+3. Verify `/robots.txt`, `/sitemap.xml`, and `/og-image.png` on the frontend host; check view-source metadata and Lighthouse.
+4. Keep `FOOD_PROVIDER=mock` until live Swiggy MCP access is approved; linked accounts still work, and unlinked accounts continue on the mock catalog.
+
 ## Validation
 
 ```powershell
@@ -99,6 +146,7 @@ cd backend
 cd frontend
 npm run lint
 npm run typecheck
+npm run test -- --run
 npm run build
 ```
 

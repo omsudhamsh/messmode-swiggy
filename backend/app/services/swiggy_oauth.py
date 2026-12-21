@@ -4,7 +4,7 @@ import logging
 import secrets
 from datetime import timedelta
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from sqlalchemy import delete, select
@@ -25,6 +25,29 @@ _CLIENT_ID_CACHE: dict[tuple[str, str], str] = {}
 
 def _oauth_base(settings: Settings) -> str:
     return settings.swiggy_oauth_base.rstrip("/")
+
+
+def _web_origin(value: str | None) -> str | None:
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+
+def _allowed_web_origins(settings: Settings) -> set[str]:
+    candidates = [settings.web_base_url, *settings.cors_origin_list]
+    return {origin for item in candidates if (origin := _web_origin(item))}
+
+
+def safe_web_origin(settings: Settings, value: str | None) -> str | None:
+    """Return a normalized origin only when it is an allowed frontend origin."""
+    origin = _web_origin(value)
+    return origin if origin in _allowed_web_origins(settings) else None
 
 
 def _safe_return_to(return_to: str | None) -> str:
@@ -72,7 +95,11 @@ async def ensure_client_id(settings: Settings, *, force: bool = False) -> str:
 
 
 async def start_swiggy_link(
-    db: AsyncSession, settings: Settings, user: User, return_to: str | None = "/profile"
+    db: AsyncSession,
+    settings: Settings,
+    user: User,
+    return_to: str | None = "/profile",
+    origin: str | None = None,
 ) -> str:
     client_id = await ensure_client_id(settings)
     verifier, challenge = new_pkce_pair()
@@ -83,6 +110,7 @@ async def start_swiggy_link(
             user_id=user.id,
             verifier_enc=encrypt_secret(settings, verifier),
             return_to=_safe_return_to(return_to),
+            return_origin=safe_web_origin(settings, origin),
             expires_at=utcnow_naive() + timedelta(minutes=10),
         )
     )
@@ -128,14 +156,19 @@ def _expiry_from_token(data: dict[str, Any]) -> Any:
 
 async def handle_swiggy_callback(
     db: AsyncSession, settings: Settings, *, code: str | None, state: str | None, error: str | None = None
-) -> tuple[bool, str]:
-    """Finish OAuth: exchange code, encrypt tokens, upsert the link. Returns (ok, return_to)."""
+) -> tuple[bool, str, str | None]:
+    """Finish OAuth: exchange code, encrypt tokens, upsert the link.
+
+    Returns (ok, return_to, return_origin). The origin is optional and only set when the
+    frontend started the flow from a configured CORS/web origin.
+    """
     if not state:
-        return False, "/profile"
+        return False, "/profile", None
     oauth_state = await db.get(OAuthState, state)
     if oauth_state is None:
-        return False, "/profile"
+        return False, "/profile", None
     return_to = oauth_state.return_to or "/profile"
+    return_origin = oauth_state.return_origin
     user_id = oauth_state.user_id
     verifier_enc = oauth_state.verifier_enc
     expired = oauth_state.expires_at < utcnow_naive()
@@ -143,7 +176,7 @@ async def handle_swiggy_callback(
     await db.commit()
 
     if error or expired or not code:
-        return False, return_to
+        return False, return_to, return_origin
 
     try:
         client_id = await ensure_client_id(settings)
@@ -164,7 +197,7 @@ async def handle_swiggy_callback(
             raise AppError("SWIGGY_AUTH_EXPIRED", "Swiggy did not return a usable token pair.", 401)
     except AppError as exc:
         logger.warning("Swiggy callback exchange failed: %s", exc.code)
-        return False, return_to
+        return False, return_to, return_origin
 
     link = (await db.execute(select(SwiggyLink).where(SwiggyLink.user_id == user_id))).scalar_one_or_none()
     values = dict(
@@ -181,7 +214,7 @@ async def handle_swiggy_callback(
         for key, value in values.items():
             setattr(link, key, value)
     await db.commit()
-    return True, return_to
+    return True, return_to, return_origin
 
 
 async def _refresh_link(db: AsyncSession, settings: Settings, link: SwiggyLink) -> str:
@@ -236,7 +269,7 @@ async def unlink_swiggy(db: AsyncSession, user_id: str) -> None:
 
 async def link_status(db: AsyncSession, settings: Settings, user_id: str) -> dict[str, Any]:
     link = (await db.execute(select(SwiggyLink).where(SwiggyLink.user_id == user_id))).scalar_one_or_none()
-    configured = bool(settings.swiggy_client_id) or bool(_CLIENT_ID_CACHE)
+    configured = bool(settings.swiggy_client_id.strip() or settings.swiggy_oauth_base.strip())
     if link is None:
         return {"linked": False, "status": None, "expires_at": None, "oauth_configured": configured}
     return {

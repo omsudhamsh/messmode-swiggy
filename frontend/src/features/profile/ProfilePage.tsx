@@ -14,6 +14,8 @@ import { Switch } from "@/components/ui/Switch";
 import { useToken } from "@/lib/auth-store";
 import { useNavigate } from "react-router-dom";
 
+import { SwiggyCard } from "./SwiggyCard";
+
 const DIET_OPTIONS = [
   { value: "any", label: "Any", hint: "No filter" },
   { value: "veg", label: "Veg", hint: "Only veg meals" },
@@ -125,6 +127,8 @@ export default function ProfilePage() {
               </div>
             </section>
 
+            <SwiggyCard />
+
             <section className="mt-4 space-y-4 rounded-card border border-line bg-surface p-4" aria-labelledby="profile-details">
               <h2 id="profile-details" className="font-display text-lg font-bold text-ink">Your details</h2>
               <Input
@@ -197,6 +201,24 @@ export default function ProfilePage() {
                 <p className="mt-2 text-[11px] leading-relaxed text-muted">
                   Changing college clears the saved hostel selection, but your account and order history remain.
                 </p>
+              </div>
+              <div className="flex items-center justify-between gap-3 border-t border-line pt-4">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-ink">Hostel</p>
+                  <p className="mt-1 text-xs leading-snug text-muted">
+                    {user.hostel_id
+                      ? `${user.hostel_name ?? "Selected hostel"} · sets tonight's menu and closing time`
+                      : "No hostel selected yet."}
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={() => navigate(user.college_id ? "/onboarding/hostel" : "/onboarding/college")}
+                >
+                  {user.hostel_id ? "Change" : user.college_id ? "Choose hostel" : "Choose college"}
+                </Button>
               </div>
             </section>
 

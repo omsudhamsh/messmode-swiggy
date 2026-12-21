@@ -19,6 +19,9 @@ coverage/
 .vite/
 *.local
 
+# Local databases
+backend/messmode.db*
+
 # Generated report HTML (PDF is a deliverable and stays)
 docs/abstract/messmode_abstract.html
 

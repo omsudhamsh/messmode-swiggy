@@ -18,6 +18,7 @@ export default function HostelStep() {
   const updateMe = useUpdateMe();
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const onboarded = Boolean(session.data?.user.onboarded);
 
   useEffect(() => {
     if (session.data?.user.hostel_id) setSelected(session.data.user.hostel_id);
@@ -36,18 +37,22 @@ export default function HostelStep() {
     setError(null);
     try {
       await updateMe.mutateAsync({ hostel_id: selected, complete_onboarding: false });
-      navigate("/onboarding/dislikes", { replace: true });
+      navigate(onboarded ? "/" : "/onboarding/dislikes", { replace: true });
     } catch (err) {
       setError(errorMessage(err));
     }
   }
 
+  const hostelCount = hostels.data?.length ?? 0;
+
   return (
     <OnboardingShell
       step="hostel"
-      eyebrow="Step 2 of 6 · Home base"
-      title="Which hostel do you eat at?"
+      eyebrow={onboarded ? "Home base" : "Step 2 of 6 · Home base"}
+      title={onboarded ? "Choose your hostel" : "Which hostel do you eat at?"}
       subtitle="Your hostel sets tonight's menu and the mess closing time we race against."
+      backTo={onboarded ? "/" : undefined}
+      showProgress={!onboarded}
     >
       {error ? (
         <p
@@ -69,15 +74,25 @@ export default function HostelStep() {
           message={errorMessage(hostels.error)}
           onRetry={() => void hostels.refetch()}
         />
-      ) : (hostels.data?.length ?? 0) === 0 ? (
+      ) : hostelCount === 0 ? (
         <EmptyState
           icon={<Info className="size-6" aria-hidden="true" />}
           title="Your mess isn't set up yet"
-          body="You can finish your profile now. The campus team can add your hostel and menu later."
+          body={
+            onboarded
+              ? "Your college doesn't have a mess configured on Mess Mode yet. Your profile and skip list are saved; check back once the campus team publishes a menu."
+              : "You can finish your profile now. The campus team can add your hostel and menu later."
+          }
           action={
-            <Button size="md" onClick={() => navigate("/onboarding/dislikes", { replace: true })}>
-              Continue setup
-            </Button>
+            onboarded ? (
+              <Button size="md" variant="secondary" onClick={() => navigate("/profile", { replace: true })}>
+                Back to profile
+              </Button>
+            ) : (
+              <Button size="md" onClick={() => navigate("/onboarding/dislikes", { replace: true })}>
+                Continue setup
+              </Button>
+            )
           }
         />
       ) : (
@@ -129,22 +144,24 @@ export default function HostelStep() {
         </fieldset>
       )}
 
-      <div className="mt-auto pt-6">
-        <Button
-          size="lg"
-          fullWidth
-          disabled={!selected}
-          loading={updateMe.isPending}
-          onClick={() => void save()}
-        >
-          {hostel ? `That's me — ${hostel.name}` : "Continue"}
-        </Button>
-        {!selected ? (
-          <p className="mt-2.5 text-center text-[12px] text-muted">
-            Choose the hostel linked to your selected college.
-          </p>
-        ) : null}
-      </div>
+      {hostelCount > 0 ? (
+        <div className="mt-auto pt-6">
+          <Button
+            size="lg"
+            fullWidth
+            disabled={!selected}
+            loading={updateMe.isPending}
+            onClick={() => void save()}
+          >
+            {hostel ? `That's me — ${hostel.name}` : "Continue"}
+          </Button>
+          {!selected ? (
+            <p className="mt-2.5 text-center text-[12px] text-muted">
+              Choose the hostel linked to your selected college.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </OnboardingShell>
   );
 }

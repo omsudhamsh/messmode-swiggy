@@ -43,6 +43,7 @@ class OAuthState(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     verifier_enc: Mapped[str] = mapped_column(Text, nullable=False)
     return_to: Mapped[str] = mapped_column(String(120), nullable=False, default="/profile")
+    return_origin: Mapped[str | None] = mapped_column(String(255), nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
 

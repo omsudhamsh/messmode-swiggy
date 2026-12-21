@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,7 @@ from app.schemas import MessageOut, SwiggyStartOut, SwiggyStatusOut
 from app.services.swiggy_oauth import (
     handle_swiggy_callback,
     link_status,
+    safe_web_origin,
     start_swiggy_link,
     unlink_swiggy,
 )
@@ -39,12 +40,15 @@ async def swiggy_status(
 
 @router.get("/swiggy/start", response_model=SwiggyStartOut)
 async def swiggy_start(
+    request: Request,
     return_to: str = Query(default="/profile", max_length=120),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> SwiggyStartOut:
-    authorize_url = await start_swiggy_link(db, settings, user, return_to)
+    authorize_url = await start_swiggy_link(
+        db, settings, user, return_to, origin=request.headers.get("origin")
+    )
     return SwiggyStartOut(authorize_url=authorize_url)
 
 
@@ -57,10 +61,13 @@ async def swiggy_callback(
     settings: Settings = Depends(get_settings),
 ) -> RedirectResponse:
     try:
-        ok, return_to = await handle_swiggy_callback(db, settings, code=code, state=state, error=error)
+        ok, return_to, return_origin = await handle_swiggy_callback(
+            db, settings, code=code, state=state, error=error
+        )
     except AppError:
-        ok, return_to = False, "/profile"
-    destination = settings.web_base_url.rstrip("/") + (return_to if return_to.startswith("/") else "/profile")
+        ok, return_to, return_origin = False, "/profile", None
+    web_origin = safe_web_origin(settings, return_origin) or settings.web_base_url.rstrip("/")
+    destination = web_origin + (return_to if return_to.startswith("/") else "/profile")
     destination = _with_param(destination, "swiggy", "linked" if ok else "error")
     return RedirectResponse(url=destination, status_code=302)
 

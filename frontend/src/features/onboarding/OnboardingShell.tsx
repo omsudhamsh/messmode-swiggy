@@ -19,6 +19,8 @@ export function OnboardingShell({
   children,
   footer,
   canGoBack = true,
+  backTo,
+  showProgress = true,
 }: {
   step: OnboardingStep;
   eyebrow: string;
@@ -27,6 +29,8 @@ export function OnboardingShell({
   children: ReactNode;
   footer?: ReactNode;
   canGoBack?: boolean;
+  backTo?: string;
+  showProgress?: boolean;
 }) {
   const navigate = useNavigate();
   const reduceMotion = useReducedMotion();
@@ -39,11 +43,11 @@ export function OnboardingShell({
   return (
     <div className="mx-auto flex min-h-dvh w-full max-w-[480px] flex-col px-5 pt-5 pb-6 safe-bottom">
       <div className="flex items-center justify-between gap-3">
-        {canGoBack && index > 0 ? (
+        {canGoBack && (backTo || index > 0) ? (
           <button
             type="button"
-            onClick={() => navigate(onboardingRouteFor(STEP_ORDER[index - 1]))}
-            aria-label={`Back to ${STEP_ORDER[index - 1]} step`}
+            onClick={() => navigate(backTo ?? onboardingRouteFor(STEP_ORDER[index - 1]))}
+            aria-label={backTo ? "Back" : `Back to ${STEP_ORDER[index - 1]} step`}
             className="inline-flex min-h-11 items-center rounded-full px-2 text-sm font-medium text-ink-2 transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
           >
             ← Back
@@ -51,7 +55,7 @@ export function OnboardingShell({
         ) : (
           <span />
         )}
-        <ProgressDots total={STEP_ORDER.length} current={index} />
+        {showProgress ? <ProgressDots total={STEP_ORDER.length} current={index} /> : null}
       </div>
 
       <motion.div

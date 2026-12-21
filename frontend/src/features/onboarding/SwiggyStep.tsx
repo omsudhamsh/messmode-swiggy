@@ -2,6 +2,7 @@ import { ArrowRight, CheckCircle2, Info, Link2Off, Sparkles } from "lucide-react
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { errorMessage } from "@/api/client";
 import { useSwiggyStart, useSwiggyStatus } from "@/api/queries";
 import { Button } from "@/components/ui/Button";
 import { OnboardingShell } from "./OnboardingShell";
@@ -17,16 +18,18 @@ export default function SwiggyStep() {
   const status = useSwiggyStatus();
   const start = useSwiggyStart();
   const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const linked = Boolean(status.data?.linked);
 
   async function connect() {
     setConnecting(true);
+    setError(null);
     try {
-      const authorizeUrl = await start.mutateAsync("/");
-      window.location.assign(authorizeUrl.authorize_url);
-    } catch {
-      // Fall through to the demo menu — Swiggy linking is optional.
+      const result = await start.mutateAsync("/");
+      window.location.assign(result.authorize_url);
+    } catch (err) {
       setConnecting(false);
-      navigate("/", { replace: true });
+      setError(errorMessage(err));
     }
   }
 
@@ -52,7 +55,17 @@ export default function SwiggyStep() {
         </ul>
       </div>
 
-      {status.data && !status.data.linked && status.data.oauth_configured === false ? (
+      {status.data?.linked ? (
+        <p
+          role="status"
+          className="mt-3 flex items-start gap-2 rounded-control border border-forest/30 bg-forest-soft/60 px-3.5 py-2.5 text-[13px] leading-snug text-forest"
+        >
+          <CheckCircle2 className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          Swiggy is linked. Continue to tonight&apos;s picks whenever you&apos;re ready.
+        </p>
+      ) : null}
+
+      {status.data && !status.data.linked && !status.data.oauth_configured ? (
         <p
           role="status"
           className="mt-3 flex items-start gap-2 rounded-control border border-gold/50 bg-gold-soft px-3.5 py-2.5 text-[12.5px] leading-snug text-ink"
@@ -63,11 +76,27 @@ export default function SwiggyStep() {
         </p>
       ) : null}
 
+      {error ? (
+        <p
+          role="alert"
+          className="mt-3 rounded-control border border-danger/20 bg-danger-soft px-3.5 py-2.5 text-[12.5px] leading-snug text-danger"
+        >
+          {error}
+        </p>
+      ) : null}
+
       <div className="mt-auto pt-6 space-y-2.5">
-        <Button size="lg" fullWidth loading={connecting} onClick={() => void connect()}>
-          Connect Swiggy
-          <ArrowRight className="size-4" aria-hidden="true" />
-        </Button>
+        {linked ? (
+          <Button size="lg" fullWidth onClick={() => navigate("/", { replace: true })}>
+            Continue to tonight
+            <ArrowRight className="size-4" aria-hidden="true" />
+          </Button>
+        ) : (
+          <Button size="lg" fullWidth loading={connecting} onClick={() => void connect()}>
+            Connect Swiggy
+            <ArrowRight className="size-4" aria-hidden="true" />
+          </Button>
+        )}
         <Button variant="secondary" size="lg" fullWidth onClick={() => navigate("/", { replace: true })}>
           Use the demo menu for now
         </Button>

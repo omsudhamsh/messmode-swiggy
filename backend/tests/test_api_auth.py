@@ -129,10 +129,10 @@ def test_dev_login_bootstrap_and_full_onboarding_journey(client) -> None:
     colleges = client.get(
         "/v1/colleges",
         headers=headers,
-        params={"q": "CMR Engineering College"},
+        params={"q": "CMR College of Engineering & Technology"},
     ).json()["items"]
-    cmr = next(item for item in colleges if item["id"] == "aicte:1-46215647134")
-    assert cmr["name"] == "CMR ENGINEERING COLLEGE"
+    cmr = next(item for item in colleges if item["id"] == "aicte:1-46228238957")
+    assert cmr["name"] == "CMR COLLEGE OF ENGINEERING & TECHNOLOGY"
     selected = client.patch("/v1/me", headers=headers, json={"college_id": cmr["id"]})
     assert selected.status_code == 200 and selected.json()["college_name"] == cmr["name"]
     assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "hostel"
@@ -249,8 +249,16 @@ def test_college_without_configured_mess_can_finish_onboarding(client) -> None:
 
     selected = client.patch("/v1/me", headers=headers, json={"college_id": college_id})
     assert selected.status_code == 200 and selected.json()["hostel_id"] is None
+    assert selected.json()["college_id"] == college_id
     assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "dislikes"
     assert client.get("/v1/hostels", headers=headers).json()["items"] == []
+    # Another pilot campus's hostel must never leak into an unconfigured college.
+    other = client.patch("/v1/me", headers=headers, json={"college_id": "aicte:1-46228238957"})
+    assert other.status_code == 200
+    assert len(client.get("/v1/hostels", headers=headers).json()["items"]) == 1
+    back = client.patch("/v1/me", headers=headers, json={"college_id": college_id})
+    assert back.status_code == 200 and back.json()["hostel_id"] is None
+    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "dislikes"
 
     dislikes = client.put(
         "/v1/me/dislikes",

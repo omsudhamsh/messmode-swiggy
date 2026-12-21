@@ -375,6 +375,55 @@ def test_swiggy_oauth_start_callback_and_status(make_client) -> None:
     assert unlinked.status_code == 200 and unlinked.json()["ok"] is True
 
 
+def test_swiggy_status_reports_oauth_ready_without_pinned_client_id(make_client) -> None:
+    c = make_client(swiggy_client_id="")
+    headers = auth_headers(c)
+
+    status = c.get("/v1/integrations/swiggy/status", headers=headers)
+    assert status.status_code == 200
+    assert status.json() == {"linked": False, "status": None, "expires_at": None, "oauth_configured": True}
+
+
+def test_swiggy_oauth_preserves_allowed_frontend_origin(make_client) -> None:
+    c = make_client(swiggy_client_id="test-client-id")
+    auth = auth_headers(c)
+    headers = {**auth, "Origin": "http://127.0.0.1:5173"}
+
+    started = c.get("/v1/integrations/swiggy/start", headers=headers, params={"return_to": "/profile"})
+    assert started.status_code == 200
+    state = dict(parse_qsl(urlsplit(started.json()["authorize_url"]).query))["state"]
+
+    async def _get_state(db, target: str):
+        return await db.get(OAuthState, target)
+
+    row = run_db(c, lambda db: _get_state(db, state))
+    assert row is not None and row.return_origin == "http://127.0.0.1:5173"
+
+    denied = c.get(
+        "/v1/integrations/swiggy/callback",
+        params={"state": state, "error": "access_denied"},
+        follow_redirects=False,
+    )
+    assert denied.status_code == 302
+    assert denied.headers["location"] == "http://127.0.0.1:5173/profile?swiggy=error"
+
+    # An origin outside the allowlist must fall back to WEB_BASE_URL (no open redirect).
+    unsafe = c.get(
+        "/v1/integrations/swiggy/start",
+        headers={**auth, "Origin": "https://evil.example"},
+        params={"return_to": "/profile"},
+    )
+    unsafe_state = dict(parse_qsl(urlsplit(unsafe.json()["authorize_url"]).query))["state"]
+    unsafe_row = run_db(c, lambda db: _get_state(db, unsafe_state))
+    assert unsafe_row is not None and unsafe_row.return_origin is None
+    fallback = c.get(
+        "/v1/integrations/swiggy/callback",
+        params={"state": unsafe_state, "error": "access_denied"},
+        follow_redirects=False,
+    )
+    assert fallback.headers["location"] == "http://localhost:5173/profile?swiggy=error"
+
+
 def test_dev_run_nudge_and_reset_keep_tokens_valid(client) -> None:
     student = auth_headers(client)
     thu = thursday()

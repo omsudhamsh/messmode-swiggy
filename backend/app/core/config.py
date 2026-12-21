@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from functools import lru_cache
 
-from pydantic import field_validator
+from cryptography.fernet import Fernet
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -48,6 +49,27 @@ class Settings(BaseSettings):
         except ValueError as exc:
             raise ValueError("Dinner service time must use HH:MM (24-hour) format.") from exc
         return value
+
+    @model_validator(mode="after")
+    def validate_production_safety(self) -> Settings:
+        """Fail fast instead of booting a production deployment with demo defaults."""
+        if self.app_env.strip().lower() != "production":
+            return self
+        if self.is_dev_auth:
+            raise ValueError("AUTH_MODE=dev is not allowed when APP_ENV=production.")
+        if self.demo_mode:
+            raise ValueError("DEMO_MODE must be false when APP_ENV=production.")
+        if not self.token_encryption_key.strip():
+            raise ValueError("TOKEN_ENCRYPTION_KEY is required when APP_ENV=production.")
+        try:
+            Fernet(self.token_encryption_key.encode("utf-8"))
+        except Exception as exc:
+            raise ValueError("TOKEN_ENCRYPTION_KEY must be a valid Fernet key.") from exc
+        if not self.internal_cron_secret.strip() or self.internal_cron_secret == "dev-cron-secret":
+            raise ValueError("Set a unique INTERNAL_CRON_SECRET when APP_ENV=production.")
+        if not self.cors_origin_list:
+            raise ValueError("CORS_ORIGINS must list your frontend origins when APP_ENV=production.")
+        return self
 
     # Food provider: mock (seeded catalog) or swiggy (MCP, with mock fallback for unlinked users).
     food_provider: str = "mock"

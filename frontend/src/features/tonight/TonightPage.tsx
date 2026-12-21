@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams, Link } from "react-router-dom";
 
 import { errorMessage, type Recommendation } from "@/api/client";
-import { useSendFeedback, useSession, useTonight } from "@/api/queries";
+import { useSendFeedback, useHostels, useSession, useTonight } from "@/api/queries";
 import { useDemoAt } from "@/lib/demo-clock";
 import { CountdownPill } from "@/components/domain/CountdownPill";
 import { MealCard } from "@/components/domain/MealCard";
@@ -106,18 +106,19 @@ export default function TonightPage() {
   const [selectedRec, setSelectedRec] = useState<Recommendation | null>(null);
   const session = useSession();
   const demoAt = useDemoAt();
-  const tonight = useTonight(demoAt, session.isSuccess);
+  const user = session.data?.user;
+  const noHostel = Boolean(session.data && !session.data.user.hostel_id);
+  const hostels = useHostels(session.isSuccess && noHostel);
+  const tonight = useTonight(demoAt, session.isSuccess && Boolean(user?.hostel_id));
 
   useEffect(
     () => { if (tonight.data?.date) { window.localStorage.setItem("mm-last-tonight", JSON.stringify(tonight.data)); } },
     [tonight.data]
   );
 
-  const user = session.data?.user;
   const openedFromNudge = Boolean(nudge || searchParams.get("nudge"));
   const showNudgeBanner = openedFromNudge && Boolean(tonight.data);
 
-  const noHostel = Boolean(session.data && !session.data.user.hostel_id);
   const content = useMemo(() => {
     if (session.isPending) {
       return (
@@ -139,12 +140,52 @@ export default function TonightPage() {
       );
     }
     if (noHostel) {
+      if (hostels.isPending) {
+        return (
+          <div className="space-y-4" aria-busy="true">
+            <Skeleton className="h-40 w-full rounded-card" />
+          </div>
+        );
+      }
+      if (hostels.isError) {
+        return (
+          <ErrorState
+            title="Couldn't load your campus hostels"
+            message={errorMessage(hostels.error)}
+            onRetry={() => void hostels.refetch()}
+          />
+        );
+      }
+      if ((hostels.data?.length ?? 0) === 0) {
+        return (
+          <EmptyState
+            icon={<Info className="size-6" aria-hidden="true" />}
+            title="Your campus mess isn't set up yet"
+            body="Your college is selected, but no hostel menu is configured on Mess Mode yet. Your profile and skip list are saved; check back after the campus team publishes the menu."
+            action={
+              <Link
+                to="/profile"
+                className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+              >
+                Open profile
+              </Link>
+            }
+          />
+        );
+      }
       return (
         <EmptyState
           icon={<Info className="size-6" aria-hidden="true" />}
           title="Pick your hostel first"
-          body="Tonight's menu and mess closing time come from your hostel. It takes two taps."
-          action={ <Link to="/onboarding/hostel" className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream">Choose hostel</Link> }
+          body="Tonight's menu and mess closing time come from your hostel. It takes one tap."
+          action={
+            <Link
+              to="/onboarding/hostel"
+              className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+            >
+              Choose hostel
+            </Link>
+          }
         />
       );
     }
@@ -214,7 +255,7 @@ export default function TonightPage() {
         ) : null}
       </>
     );
-  }, [session.error, session.isPending, session.isError, noHostel, tonight, setSelectedRec]);
+  }, [session.error, session.isPending, session.isError, noHostel, hostels, tonight, setSelectedRec]);
 
   return (
     <AppShell>

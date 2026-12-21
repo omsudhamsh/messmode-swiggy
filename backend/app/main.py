@@ -15,10 +15,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import AppError, app_error_handler, error_body, validation_error_handler
+from app.core.logging import install_access_log_redaction
 from app.db.session import init_models, make_engine, make_sessionmaker
 from app.services.colleges import warm_college_search
 
 logger = logging.getLogger("messmode.api")
+install_access_log_redaction()
 
 _HTTP_CODES = {
     401: "UNAUTHENTICATED",

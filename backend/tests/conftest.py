@@ -50,7 +50,7 @@ def make_settings(tmp_path: Path, **overrides: object) -> Settings:
         "token_encryption_key": "",
     }
     values.update(overrides)
-    return Settings(**values)  # type: ignore[arg-type]
+    return Settings(_env_file=None, **values)  # type: ignore[arg-type]
 
 
 @pytest.fixture(autouse=True)

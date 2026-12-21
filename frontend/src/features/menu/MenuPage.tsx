@@ -2,7 +2,7 @@ import { CalendarDays, CheckCircle2, Info } from "lucide-react";
 import { Link } from "react-router-dom";
 
 import { errorMessage, isApiError, type MenuItem } from "@/api/client";
-import { useMenu, useSession } from "@/api/queries";
+import { useHostels, useMenu, useSession } from "@/api/queries";
 import { EmptyState, ErrorState } from "@/components/feedback/States";
 import { AppShell } from "@/components/layout/AppShell";
 import { PageHeader } from "@/components/layout/Screen";
@@ -36,6 +36,8 @@ function MealList({ title, items }: { title: string; items: MenuItem[] }) {
 export default function MenuPage() {
   const session = useSession();
   const user = session.data?.user;
+  const noHostel = Boolean(user && !user.hostel_id);
+  const hostels = useHostels(session.isSuccess && noHostel);
   const menu = useMenu(undefined, session.isSuccess && Boolean(user?.hostel_id));
 
   return (
@@ -56,19 +58,45 @@ export default function MenuPage() {
         ) : session.isError ? (
           <ErrorState title="Couldn't load your account" message={errorMessage(session.error)} />
         ) : !user?.hostel_id ? (
-          <EmptyState
-            icon={<Info className="size-6" aria-hidden="true" />}
-            title="No mess is linked yet"
-            body="Choose a hostel if your college has been set up. Your account and order history stay available either way."
-            action={
-              <Link
-                to={user?.college_id ? "/onboarding/hostel" : "/onboarding/college"}
-                className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
-              >
-                {user?.college_id ? "Choose hostel" : "Choose college"}
-              </Link>
-            }
-          />
+          hostels.isPending ? (
+            <div className="space-y-3" aria-busy="true">
+              <Skeleton className="h-20 w-full" />
+            </div>
+          ) : hostels.isError ? (
+            <ErrorState
+              title="Couldn't load hostels"
+              message={errorMessage(hostels.error)}
+              onRetry={() => void hostels.refetch()}
+            />
+          ) : (hostels.data?.length ?? 0) === 0 ? (
+            <EmptyState
+              icon={<Info className="size-6" aria-hidden="true" />}
+              title="No mess is linked yet"
+              body="Your college doesn't have a mess on Mess Mode yet. Your profile and skip list are saved; check back after the campus team publishes a menu."
+              action={
+                <Link
+                  to="/profile"
+                  className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+                >
+                  Open profile
+                </Link>
+              }
+            />
+          ) : (
+            <EmptyState
+              icon={<Info className="size-6" aria-hidden="true" />}
+              title="Pick your hostel first"
+              body="Choose your hostel to see this week's mess menu and closing time."
+              action={
+                <Link
+                  to="/onboarding/hostel"
+                  className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+                >
+                  Choose hostel
+                </Link>
+              }
+            />
+          )
         ) : menu.isPending ? (
           <div className="space-y-3" aria-busy="true">
             <Skeleton className="h-24 w-full" />

@@ -190,6 +190,23 @@ def test_tonight_at_override_validation_and_demo_gate(client, make_client) -> No
     assert body["menu_published"] is True
 
 
+def test_tonight_at_override_requires_dev_auth(make_client) -> None:
+    c = make_client(demo_mode=True, auth_mode="clerk")
+    settings = c.app.state.settings
+    last_week = (this_week() - timedelta(days=7)).isoformat()
+    at = f"{last_week}T18:05:00+05:30"
+
+    async def _load(db):
+        from app.models.core import User
+        from app.services.tonight import load_tonight
+
+        user = await db.get(User, "u_demo_aarav")
+        return await load_tonight(db, settings, user, at=at)
+
+    night = run_db(c, _load)
+    assert night.date.isoformat() == today_ist().isoformat()
+
+
 def test_nudge_job_idempotent_holdout_and_sent_nudge_unlocks_tonight(client) -> None:
     thu = thursday()
     headers = auth_headers(client)

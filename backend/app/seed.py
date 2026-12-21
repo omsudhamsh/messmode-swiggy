@@ -2,13 +2,15 @@
 week menu, 50 students (demo user + 49 cohort), a mess rep and a pilot admin.
 
 Run with `python -m app.seed --reset` (or `POST /v1/dev/reset` in dev mode).
+On an existing database, `python -m app.seed --ensure-current-week` adds only the
+missing published menu for the current week and preserves accounts, links and orders.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -22,7 +24,8 @@ from app.models.ops import Event, JobRun, McpCall, OAuthState, PushSubscription,
 from app.models.order import Feedback, Order, OrderIntent
 
 CAMPUS = "CMR Group of Institutions, Kandlakoya (CMRCET demo)"
-COLLEGE_ID = "aicte:1-46215647134"
+# CMR COLLEGE OF ENGINEERING & TECHNOLOGY (CMRCET), Kandlakoya — the team's campus.
+COLLEGE_ID = "aicte:1-46228238957"
 HOSTEL_ID = "h_block_a"
 HOSTEL_NAME = "Block A"
 MESS_CLOSE = "19:30"
@@ -200,6 +203,56 @@ async def _already_seeded(db: AsyncSession) -> bool:
     return demo_user is not None and await db.get(Hostel, HOSTEL_ID) is not None
 
 
+async def _ensure_week_menu(
+    db: AsyncSession,
+    week: date,
+    *,
+    created_by: str | None,
+    now_utc: datetime,
+) -> tuple[bool, int]:
+    """Create the seeded published menu for `week` if it does not exist yet."""
+    dish_by_name = {name: dish_id for dish_id, name, _, _, _ in DISHES}
+    menu_id = f"menu_{HOSTEL_ID}_{week.isoformat()}"
+    if await db.get(Menu, menu_id) is not None:
+        return False, 0
+
+    db.add(
+        Menu(
+            id=menu_id,
+            hostel_id=HOSTEL_ID,
+            week_start=week,
+            status="published",
+            photo_paths=[],
+            ocr_note="seeded",
+            created_by=created_by,
+            published_at=now_utc - timedelta(hours=20),
+        )
+    )
+    await db.flush()
+
+    item_count = 0
+    for day_index in range(7):
+        service_date = week + timedelta(days=day_index)
+        for slot in ("lunch", "dinner"):
+            for position, dish_name in enumerate(MENU_PLAN[day_index][slot]):
+                dish_id = dish_by_name[dish_name]
+                db.add(
+                    MenuItem(
+                        id=f"mi_{week.strftime('%Y%m%d')}_{day_index}_{slot[0]}_{position}",
+                        menu_id=menu_id,
+                        service_date=service_date,
+                        meal_slot=slot,
+                        dish_id=dish_id,
+                        raw_text=dish_name,
+                        confidence=1.0,
+                        position=position,
+                    )
+                )
+                item_count += 1
+    await db.flush()
+    return True, item_count
+
+
 def _merge_seed_user(existing: User | None, seeded: User) -> User:
     if existing is None:
         return seeded
@@ -224,11 +277,29 @@ async def seed_database(
     *,
     reset: bool = False,
     week_start: date | None = None,
+    ensure_current_week: bool = False,
 ) -> dict[str, int]:
     async with session_factory() as db:
         if reset:
             await wipe_all(db)
         elif await _already_seeded(db):
+            week = monday_of(week_start or today_ist())
+            if ensure_current_week:
+                now_utc = utcnow_naive()
+                creator = (
+                    await db.scalar(select(User.id).where(User.email == REP_EMAIL).limit(1))
+                    or await db.scalar(select(User.id).where(User.email == DEMO_EMAIL).limit(1))
+                )
+                created, item_count = await _ensure_week_menu(
+                    db, week, created_by=creator, now_utc=now_utc
+                )
+                await db.commit()
+                return {
+                    "skipped": 0 if created else 1,
+                    "menus": 1 if created else 0,
+                    "menu_items": item_count,
+                    "week_start_ordinal": week.toordinal(),
+                }
             return {"skipped": 1, "dish_count": len(DISHES), "student_count": STUDENT_COUNT + 1}
 
         week = monday_of(week_start or today_ist())
@@ -366,40 +437,9 @@ async def seed_database(
                 )
 
         # ---------------------------------------------------------------- week menu
-        dish_by_name = {name: dish_id for dish_id, name, _, _, _ in DISHES}
-        menu_id = f"menu_{HOSTEL_ID}_{week.isoformat()}"
-        menu = Menu(
-            id=menu_id,
-            hostel_id=HOSTEL_ID,
-            week_start=week,
-            status="published",
-            photo_paths=[],
-            ocr_note="seeded",
-            created_by=rep.id,
-            published_at=now_utc - timedelta(hours=20),
+        _, item_count = await _ensure_week_menu(
+            db, week, created_by=rep.id, now_utc=now_utc
         )
-        db.add(menu)
-        await db.flush()
-
-        item_count = 0
-        for day_index in range(7):
-            service_date = week + timedelta(days=day_index)
-            for slot in ("lunch", "dinner"):
-                for position, dish_name in enumerate(MENU_PLAN[day_index][slot]):
-                    dish_id = dish_by_name[dish_name]
-                    db.add(
-                        MenuItem(
-                            id=f"mi_{week.strftime('%Y%m%d')}_{day_index}_{slot[0]}_{position}",
-                            menu_id=menu_id,
-                            service_date=service_date,
-                            meal_slot=slot,
-                            dish_id=dish_id,
-                            raw_text=dish_name,
-                            confidence=1.0,
-                            position=position,
-                        )
-                    )
-                    item_count += 1
 
         await db.commit()
 
@@ -429,6 +469,11 @@ async def _main() -> None:
         default=None,
         help="Monday of the menu week (YYYY-MM-DD)",
     )
+    parser.add_argument(
+        "--ensure-current-week",
+        action="store_true",
+        help="If already seeded, add the current week's published menu only when missing",
+    )
     args = parser.parse_args()
 
     from app.core.config import get_settings
@@ -437,7 +482,12 @@ async def _main() -> None:
     engine = make_engine(settings)
     await init_models(engine)
     factory = make_sessionmaker(engine)
-    counts = await seed_database(factory, reset=args.reset, week_start=args.week_start)
+    counts = await seed_database(
+        factory,
+        reset=args.reset,
+        week_start=args.week_start,
+        ensure_current_week=args.ensure_current_week,
+    )
     print("Seed complete:", counts)
     await engine.dispose()
 

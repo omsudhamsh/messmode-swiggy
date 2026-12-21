@@ -336,7 +336,7 @@ async def load_tonight(
     from app.core.time import now_ist
 
     now = now_ist()
-    if at and settings.demo_mode:
+    if at and settings.demo_mode and settings.is_dev_auth:
         try:
             parsed = parse_demo_at(at)
         except ValueError as exc:
