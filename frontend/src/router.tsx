@@ -90,7 +90,7 @@ export default function AppRouter() {
     <Suspense fallback={<RouteFallback />}>
       <Routes>
         <Route path="/" element={<RootRoute />} />
-        <Route path="/tonight" element={<RootRoute />} />
+        <Route path="/tonight" element={<RequireSession><TonightPage /></RequireSession>} />
         <Route path="/tonight/:nudge" element={<RequireSession><TonightPage /></RequireSession>} />
         <Route path="/welcome" element={<WelcomePage />} />
         <Route path="/auth" element={<AuthPage />} />
