@@ -17,9 +17,11 @@ export function onboardingRouteFor(nextStep: string): string {
 export function postLoginRoute(session: {
   onboarded: boolean;
   next_step: string;
-  user?: { role: string };
+  user?: { role: string; college_id?: string | null; hostel_id?: string | null };
 }): string {
   if (session.user?.role === "rep" || session.user?.role === "admin") return "/rep";
   if (!session.onboarded) return onboardingRouteFor(session.next_step);
+  if (!session.user?.college_id) return "/onboarding/college";
+  if (!session.user.hostel_id) return "/onboarding/hostel";
   return "/";
 }

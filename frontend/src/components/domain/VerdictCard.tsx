@@ -39,11 +39,11 @@ export function VerdictCard({
           id="verdict-heading"
           className="mt-3 font-display text-[24px] font-extrabold leading-[1.1] tracking-[-0.03em] text-ink"
         >
-          The menu isn&apos;t up yet. We&apos;ll check again at 5 PM.
+          No campus mess menu is available yet.
         </h2>
         <p className="mt-2 text-sm leading-relaxed text-ink-2">
           {note ??
-            `Your mess rep publishes the week's menu by 5 PM. Once it lands, this page shows the verdict and three meals that can reach you before the mess closes at ${formatHhmm(closeAt)}.`}
+            `Once your campus publishes its menu, Mess Mode can show the dinner verdict. Live Swiggy options must arrive before ${formatHhmm(closeAt)}.`}
         </p>
       </motion.section>
     );

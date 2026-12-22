@@ -58,10 +58,12 @@ export function MealCard({
     >
       <span className="flex items-start justify-between gap-3">
         <RankBadge rank={rec.rank} />
-        <span className="flex items-center gap-1 text-xs font-semibold text-ink-2">
-          <Star className="size-3.5 fill-gold text-gold" aria-hidden="true" />
-          <span className="tabular">{rec.rating.toFixed(1)}</span>
-        </span>
+        {rec.rating != null ? (
+          <span className="flex items-center gap-1 text-xs font-semibold text-ink-2">
+            <Star className="size-3.5 fill-gold text-gold" aria-hidden="true" />
+            <span className="tabular">{rec.rating.toFixed(1)}</span>
+          </span>
+        ) : null}
       </span>
 
       <span className="mt-2.5 block font-display text-[17px] font-bold leading-tight tracking-[-0.02em] text-ink">

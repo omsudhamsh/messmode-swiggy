@@ -32,7 +32,7 @@ def value_score(candidate: MealCandidate, ceiling: int, window_minutes: int) -> 
     price_component = 1 - ((candidate.estimated_to_pay or candidate.price) / max(ceiling, 1))
     eta_component = 1 - (candidate.eta_min / max(window_minutes, 1))
     return (
-        0.45 * (candidate.rating / 5.0)
+        0.45 * ((candidate.rating or 0) / 5.0)
         + 0.35 * price_component
         + 0.20 * eta_component
     )
@@ -95,7 +95,7 @@ def rank_meals(
             f"{note} " if note else ""
         ) + "Other options were excluded because delivery and tax totals aren't available."
 
-    pool = sorted(pool, key=lambda c: (c.estimated_to_pay or 0, -c.rating, c.eta_min))
+    pool = sorted(pool, key=lambda c: (c.estimated_to_pay or 0, -(c.rating or 0), c.eta_min))
 
     picked: list[tuple[MealCandidate, str]] = []
 
@@ -105,9 +105,9 @@ def rank_meals(
             pool.remove(item)
 
     if pool:
-        take(min(pool, key=lambda c: (c.estimated_to_pay or 0, -c.rating, c.eta_min)), "cheapest")
+        take(min(pool, key=lambda c: (c.estimated_to_pay or 0, -(c.rating or 0), c.eta_min)), "cheapest")
     if pool:
-        take(min(pool, key=lambda c: (c.eta_min, c.estimated_to_pay or 0, -c.rating)), "fastest")
+        take(min(pool, key=lambda c: (c.eta_min, c.estimated_to_pay or 0, -(c.rating or 0))), "fastest")
     if pool:
         take(
             max(

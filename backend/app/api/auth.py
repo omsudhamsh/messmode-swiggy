@@ -24,6 +24,8 @@ from app.schemas import (
     DishOut,
     DislikesOut,
     DislikesPut,
+    HostelCreate,
+    HostelOut,
     HostelsOut,
     MessageOut,
     MeUpdate,
@@ -34,6 +36,7 @@ from app.services.clerk_identity import verified_clerk_identity
 from app.services.cohort import cohort_for_email
 from app.services.colleges import get_college
 from app.services.events import record_event
+from app.services.hostels import create_hostel
 
 router = APIRouter(prefix="/v1", tags=["auth & profile"])
 
@@ -133,11 +136,7 @@ async def _next_step(db: AsyncSession, user: User) -> str:
     if not user.college_id:
         return "college"
     if not user.hostel_id:
-        configured_hostel = await db.scalar(
-            select(Hostel.id).where(Hostel.college_id == user.college_id).limit(1)
-        )
-        if configured_hostel is not None:
-            return "hostel"
+        return "hostel"
     if await _dislike_count(db, user.id) < 3:
         return "dislikes"
     if user.onboarded_at is None:
@@ -231,7 +230,9 @@ async def update_me(
         hostel = await db.get(Hostel, payload.hostel_id)
         if hostel is None:
             raise AppError("VALIDATION_ERROR", "Pick a valid hostel.", 422)
-        if user.college_id and hostel.college_id != user.college_id:
+        if not user.college_id:
+            raise AppError("VALIDATION_ERROR", "Choose your college before choosing a hostel.", 422)
+        if hostel.college_id != user.college_id:
             raise AppError("VALIDATION_ERROR", "Pick a hostel that belongs to your selected college.", 422)
         user.hostel_id = hostel.id
     if payload.diet is not None:
@@ -244,17 +245,13 @@ async def update_me(
         user.notify_opt_in = payload.notify_opt_in
 
     if payload.complete_onboarding:
-        configured_hostel = (
-            await db.scalar(
-                select(Hostel.id).where(Hostel.college_id == user.college_id).limit(1)
-            )
-            if user.college_id
-            else None
-        )
-        if not user.hostel_id and configured_hostel is not None:
-            raise AppError("VALIDATION_ERROR", "Pick your hostel first.", 422)
         if not user.college_id:
             raise AppError("VALIDATION_ERROR", "Pick your college first.", 422)
+        if not user.hostel_id:
+            raise AppError("VALIDATION_ERROR", "Pick your hostel first.", 422)
+        hostel = await db.get(Hostel, user.hostel_id)
+        if hostel is None or hostel.college_id != user.college_id:
+            raise AppError("VALIDATION_ERROR", "Pick a hostel that belongs to your selected college.", 422)
         if await _dislike_count(db, user.id) < 3:
             raise AppError("VALIDATION_ERROR", "Pick at least 3 dishes you'd rather skip.", 422)
         if user.onboarded_at is None:
@@ -295,11 +292,23 @@ async def delete_me(
 async def list_hostels(
     db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)
 ) -> HostelsOut:
-    query = select(Hostel)
-    if user.college_id:
-        query = query.where(Hostel.college_id == user.college_id)
+    if not user.college_id:
+        return HostelsOut(items=[])
+    query = select(Hostel).where(Hostel.college_id == user.college_id)
     hostels = (await db.execute(query.order_by(Hostel.campus.asc(), Hostel.name.asc()))).scalars().all()
     return HostelsOut(items=[hostel_to_out(h) for h in hostels])
+
+
+@router.post("/hostels", response_model=HostelOut, status_code=201)
+async def add_hostel(
+    payload: HostelCreate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+    _: None = Depends(rate_limit("hostel_create", 10, 60)),
+) -> HostelOut:
+    hostel = await create_hostel(db, user, payload.name)
+    await db.commit()
+    return hostel_to_out(hostel)
 
 
 @router.get("/dishes", response_model=DishesOut)

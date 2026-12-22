@@ -30,6 +30,7 @@ def test_ensure_current_week_adds_only_the_missing_menu_and_preserves_data(make_
         "/v1/me",
         headers=keep_headers,
         json={
+            "college_id": "aicte:1-46228238957",
             "hostel_id": "h_block_a",
             "display_name": "Keep Me",
             "diet": "veg",

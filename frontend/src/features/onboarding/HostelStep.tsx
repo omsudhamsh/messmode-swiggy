@@ -3,9 +3,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { errorMessage } from "@/api/client";
-import { useHostels, useSession, useUpdateMe } from "@/api/queries";
+import { useCreateHostel, useHostels, useSession, useUpdateMe } from "@/api/queries";
 import { EmptyState, ErrorState } from "@/components/feedback/States";
 import { Button } from "@/components/ui/Button";
+import { Input } from "@/components/ui/Input";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { cn } from "@/lib/cn";
 import { formatHhmm } from "@/lib/time";
@@ -16,9 +17,17 @@ export default function HostelStep() {
   const session = useSession();
   const hostels = useHostels(session.isSuccess);
   const updateMe = useUpdateMe();
+  const createHostel = useCreateHostel();
   const [selected, setSelected] = useState<string | null>(null);
+  const [hostelName, setHostelName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const onboarded = Boolean(session.data?.user.onboarded);
+
+  useEffect(() => {
+    if (session.data && !session.data.user.college_id) {
+      navigate("/onboarding/college", { replace: true });
+    }
+  }, [session.data, navigate]);
 
   useEffect(() => {
     if (session.data?.user.hostel_id) setSelected(session.data.user.hostel_id);
@@ -43,6 +52,17 @@ export default function HostelStep() {
     }
   }
 
+  async function addHostel() {
+    setError(null);
+    try {
+      const hostel = await createHostel.mutateAsync(hostelName);
+      setSelected(hostel.id);
+      setHostelName("");
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
   const hostelCount = hostels.data?.length ?? 0;
 
   return (
@@ -51,7 +71,7 @@ export default function HostelStep() {
       eyebrow={onboarded ? "Home base" : "Step 2 of 6 · Home base"}
       title={onboarded ? "Choose your hostel" : "Which hostel do you eat at?"}
       subtitle="Your hostel sets tonight's menu and the mess closing time we race against."
-      backTo={onboarded ? "/" : undefined}
+      backTo={onboarded ? "/profile" : undefined}
       showProgress={!onboarded}
     >
       {error ? (
@@ -77,23 +97,8 @@ export default function HostelStep() {
       ) : hostelCount === 0 ? (
         <EmptyState
           icon={<Info className="size-6" aria-hidden="true" />}
-          title="Your mess isn't set up yet"
-          body={
-            onboarded
-              ? "Your college doesn't have a mess configured on Mess Mode yet. Your profile and skip list are saved; check back once the campus team publishes a menu."
-              : "You can finish your profile now. The campus team can add your hostel and menu later."
-          }
-          action={
-            onboarded ? (
-              <Button size="md" variant="secondary" onClick={() => navigate("/profile", { replace: true })}>
-                Back to profile
-              </Button>
-            ) : (
-              <Button size="md" onClick={() => navigate("/onboarding/dislikes", { replace: true })}>
-                Continue setup
-              </Button>
-            )
-          }
+          title="No hostel listed yet"
+          body="Enter the actual name of the hostel you live in. You must select a hostel to continue."
         />
       ) : (
         <fieldset className="space-y-2.5 border-0 p-0">
@@ -144,6 +149,48 @@ export default function HostelStep() {
         </fieldset>
       )}
 
+      {hostels.isSuccess ? (
+        <section className="mt-4 rounded-card border border-line bg-surface p-4">
+          <h2 className="font-semibold text-ink">
+            {hostelCount > 0 ? "Your hostel isn't listed?" : "Add your hostel"}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-muted">
+            Enter its real name. A closing time of 9:00 PM, 10:00 PM, or 10:30 PM will be assigned once and shown below.
+          </p>
+          <form
+            className="mt-3 space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void addHostel();
+            }}
+          >
+            <Input
+              label="Hostel name"
+              id="hostel-name"
+              autoComplete="organization"
+              required
+              minLength={2}
+              maxLength={120}
+              placeholder="e.g. North Block Hostel"
+              value={hostelName}
+              onChange={(event) => {
+                setHostelName(event.target.value);
+                setError(null);
+              }}
+            />
+            <Button
+              size="md"
+              fullWidth
+              type="submit"
+              disabled={hostelName.trim().length < 2}
+              loading={createHostel.isPending}
+            >
+              Add and select hostel
+            </Button>
+          </form>
+        </section>
+      ) : null}
+
       {hostelCount > 0 ? (
         <div className="mt-auto pt-6">
           <Button
@@ -157,7 +204,7 @@ export default function HostelStep() {
           </Button>
           {!selected ? (
             <p className="mt-2.5 text-center text-[12px] text-muted">
-              Choose the hostel linked to your selected college.
+              Select your hostel to continue. Its closing time controls tonight's delivery window.
             </p>
           ) : null}
         </div>

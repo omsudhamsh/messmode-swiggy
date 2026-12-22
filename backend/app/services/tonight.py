@@ -105,6 +105,7 @@ class EveningEvaluation:
 def recommendation_to_out(rec: Recommendation) -> RecommendationOut:
     payload = rec.payload or {}
     estimated_total = payload.get("estimated_total")
+    rating = rec.rating if rec.rating > 0 else None
     return RecommendationOut(
         id=rec.id,
         rank=rec.rank_label,
@@ -116,7 +117,7 @@ def recommendation_to_out(rec: Recommendation) -> RecommendationOut:
         price=rec.price,
         estimated_total=int(estimated_total) if estimated_total is not None else None,
         eta_min=rec.eta_min,
-        rating=rec.rating,
+        rating=rating,
         arrives_by=rec.arrives_by,
         deep_link=rec.deep_link if rec.provider == "swiggy" else None,
     )
@@ -139,6 +140,8 @@ async def ensure_recommendations(
     *,
     anchor: datetime,
     window_minutes: int,
+    cache_ttl_minutes: int = RECS_TTL_MINUTES,
+    empty_cache_ttl_minutes: int = EMPTY_RECS_TTL_MINUTES,
 ) -> tuple[list[Recommendation], str | None, str]:
     """Return (recommendations, note, provider_used) for the nudge's current cached batch.
 
@@ -205,7 +208,7 @@ async def ensure_recommendations(
         note = rank.note if not note else f"{note} {rank.note}"
 
     batch = uuid.uuid4().hex
-    ttl = RECS_TTL_MINUTES if rank.meals else EMPTY_RECS_TTL_MINUTES
+    ttl = cache_ttl_minutes if rank.meals else empty_cache_ttl_minutes
     expires = utcnow_naive() + timedelta(minutes=ttl)
     created: list[Recommendation] = []
     for ranked in rank.meals:
@@ -233,7 +236,7 @@ def _rec_from_ranked(nudge_id: str, ranked: RankedMeal, batch: str, expires: dat
         item_name=c.item_name,
         price=c.price,
         eta_min=c.eta_min,
-        rating=c.rating,
+        rating=c.rating or 0.0,
         rank_label=ranked.rank_label,
         arrives_by=ranked.arrives_by,
         deep_link=c.deep_link,
@@ -276,7 +279,62 @@ async def evaluate_evening(
 
     menu = await get_published_menu(db, hostel.id, service_date)
     evaluation.menu = menu
-    if menu is None or meal_slot != "dinner":
+    if meal_slot != "dinner":
+        return evaluation
+    if menu is None:
+        if desired != "swiggy":
+            evaluation.recs_note = (
+                "No campus mess menu is published yet. Connect Swiggy to browse live options."
+            )
+            return evaluation
+
+        nudge = (
+            await db.execute(
+                select(Nudge).where(
+                    Nudge.user_id == user.id,
+                    Nudge.service_date == service_date,
+                    Nudge.meal_slot == meal_slot,
+                )
+            )
+        ).scalar_one_or_none()
+        if nudge is None:
+            nudge = Nudge(
+                user_id=user.id,
+                menu_id=None,
+                service_date=service_date,
+                meal_slot=meal_slot,
+                trigger_type="no_menu",
+                trigger_dish_ids=[],
+                status="draft",
+                title="Campus menu unavailable",
+                body="",
+            )
+            db.add(nudge)
+            await db.flush()
+        else:
+            nudge.menu_id = None
+            nudge.trigger_type = "no_menu"
+            nudge.trigger_dish_ids = []
+            nudge.status = "draft"
+
+        live_window = max(0, int((close_dt - now).total_seconds() // 60))
+        recs, note, provider_used = await ensure_recommendations(
+            db,
+            settings,
+            user,
+            nudge,
+            anchor=now,
+            window_minutes=live_window,
+            cache_ttl_minutes=2,
+            empty_cache_ttl_minutes=2,
+        )
+        evaluation.nudge = nudge
+        evaluation.recommendations = recs
+        evaluation.recs_note = (
+            "No campus mess menu is published yet. "
+            + (note or "Live Swiggy options are shown below and must arrive before this hostel closes.")
+        )
+        evaluation.provider_used = provider_used
         return evaluation
 
     items = await dinner_items_with_dishes(db, menu.id, service_date)

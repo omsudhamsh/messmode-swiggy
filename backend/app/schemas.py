@@ -53,6 +53,18 @@ class HostelOut(ORMModel):
     mess_close_time: str
 
 
+class HostelCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+
+    @field_validator("name")
+    @classmethod
+    def normalized_name(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if len(normalized) < 2:
+            raise ValueError("Enter your hostel name.")
+        return normalized
+
+
 class CollegeOut(BaseModel):
     id: str
     name: str
@@ -182,7 +194,7 @@ class RecommendationOut(BaseModel):
     price: int
     estimated_total: int | None = None
     eta_min: int
-    rating: float
+    rating: float | None = None
     arrives_by: str | None = None
     deep_link: str | None = None
 
@@ -224,8 +236,8 @@ class CartOut(BaseModel):
     restaurant_name: str
     items: list[CartItemOut]
     item_total: int
-    delivery_fee: int
-    taxes: int
+    delivery_fee: int | None = None
+    taxes: int | None = None
     to_pay: int
     eta_min: int
     address_label: str

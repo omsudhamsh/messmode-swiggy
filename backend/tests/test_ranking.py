@@ -14,7 +14,7 @@ def meal(
     *,
     price: int,
     eta: int,
-    rating: float = 4.2,
+    rating: float | None = 4.2,
     diet: str = "veg",
     restaurant_id: str = "rest_1",
 ) -> MealCandidate:
@@ -119,6 +119,14 @@ def test_unknown_cart_totals_are_not_recommended_under_all_in_budget() -> None:
 
     assert result.meals == []
     assert result.note == "Delivery and tax totals aren't available to verify the all-in budget."
+
+
+def test_missing_rating_does_not_break_ranking() -> None:
+    candidate = meal("unrated", price=80, eta=20, rating=None)
+
+    result = rank_meals([candidate], max_price=120, diet="veg", window_minutes=90, now=NOW)
+
+    assert result.meals[0].candidate.rating is None
 
 
 def test_three_strict_matches_do_not_relax_and_ignore_pricier_meals() -> None:

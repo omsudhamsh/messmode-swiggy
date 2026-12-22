@@ -303,13 +303,13 @@ erDiagram
 
 | Table | Key columns | Constraints / indexes |
 |---|---|---|
-| `hostels` | `id`, `campus`, `name`, `mess_close_time`, `timezone` | unique `(campus, name)` |
+| `hostels` | `id`, `campus`, `name`, `mess_close_time`, `timezone` | unique `(campus, name)`; students can register their hostel for any directory college, with one persisted close-time assignment |
 | `users` | `id` (Supabase uid), `email`, `display_name`, `hostel_id`, `diet`, `max_price`, `avoid_repeats`, `notify_opt_in`, `role`, `pilot_cohort`, `onboarded_at` | idx `hostel_id`, `role`, `pilot_cohort` |
 | `dishes` | `id`, `canonical_name`, `aliases text[]`, `category`, `is_default_trigger` | unique `canonical_name` |
 | `user_dislikes` | `user_id`, `dish_id`, `weight`, `source` | PK `(user_id, dish_id)` |
 | `menus` | `id`, `hostel_id`, `week_start`, `status`, `photo_paths text[]`, `created_by`, `published_at` | unique `(hostel_id, week_start)` |
 | `menu_items` | `id`, `menu_id`, `service_date`, `meal_slot`, `dish_id`, `raw_text`, `confidence`, `position` | idx `(menu_id, service_date, meal_slot)` |
-| `nudges` | `id`, `user_id`, `menu_id`, `service_date`, `meal_slot`, `trigger_type`, `trigger_dish_ids uuid[]`, `status`, `channel`, `title`, `body`, `sent_at`, `opened_at` | unique `(user_id, service_date, meal_slot)`; idx `(status, service_date)` |
+| `nudges` | `id`, `user_id`, nullable `menu_id`, `service_date`, `meal_slot`, `trigger_type`, `trigger_dish_ids uuid[]`, `status`, `channel`, `title`, `body`, `sent_at`, `opened_at` | `menu_id` is null only for draft live-browse context without a published campus menu; unique `(user_id, service_date, meal_slot)`; idx `(status, service_date)` |
 | `recommendations` | `id`, `nudge_id`, `provider`, `restaurant_id`, `restaurant_name`, `item_id`, `item_name`, `price`, `eta_min`, `rating`, `rank_label`, `deep_link`, `payload jsonb`, `expires_at` | idx `nudge_id` |
 | `order_intents` | `id`, `user_id`, `recommendation_id`, `cart_snapshot jsonb`, `status`, `provider`, `expires_at` | idx `user_id`; expires in 10 min |
 | `orders` | `id`, `user_id`, `intent_id`, `provider`, `provider_order_id`, `status`, `total`, `payment_method`, `placed_at`, `raw jsonb` | idx `(user_id, placed_at)` |
@@ -360,6 +360,7 @@ erDiagram
 | PATCH | `/v1/me` | user | Name, hostel, diet, budget, avoid-repeats, notify opt-in |
 | DELETE | `/v1/me` | user | Delete account + cascade (privacy) |
 | GET | `/v1/hostels` | user | Hostel picker |
+| POST | `/v1/hostels` | user | Register/reuse a hostel under the selected college and persist its assigned closing time |
 | GET | `/v1/dishes?q=` | user | Canonical dish search |
 | GET | `/v1/me/dislikes` | user | Current dislike set |
 | PUT | `/v1/me/dislikes` | user | Replace dislike set (bulk) |
@@ -469,7 +470,7 @@ sequenceDiagram
   P->>U: Tonight
 ```
 
-Acceptance: reloading mid-onboarding resumes at the right step; dislikes require ≥3; notification permission is requested only after the explainer; skipping Swiggy link keeps the mock provider.
+Acceptance: every student must select a hostel, including when their college has no configured hostel; students can register the real hostel name for any directory college and its assigned close time stays stable. Reloading mid-onboarding resumes at the right step; dislikes require ≥3; notification permission is requested only after the explainer. Live Swiggy browse remains available for linked students when no campus menu is published; no mock option is presented as live.
 
 ### 6.2 Weekly menu ingestion (rep)
 
@@ -593,6 +594,8 @@ Acceptance: the confirm sheet always shows item, total, address, payment method 
 **Demo safety:** if OAuth is unavailable or the token expires during recording, `FOOD_PROVIDER=mock` returns identical DTOs and the UI labels the source as `demo menu`. The rest of the journey is unchanged. In `auto`/`swiggy` mode, linked users stay on live Swiggy even when it fails: Tonight shows an honest empty state with the error note instead of mock meals.
 
 ### 7.3 Tool mapping
+
+The adapter checks `tools/list` on each authenticated MCP session and calls only capabilities the server advertises. Missing required tools produce an explicit integration error; optional discovery failures do not cause mock data to be substituted for a linked user.
 
 | Mess Mode need | MCP tool(s) | Notes |
 |---|---|---|

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams, Link } from "react-router-dom";
 
 import { errorMessage, type Recommendation } from "@/api/client";
-import { useSendFeedback, useHostels, useSession, useTonight } from "@/api/queries";
+import { useSendFeedback, useHostels, useSession, useSwiggyStatus, useTonight } from "@/api/queries";
 import { useDemoAt } from "@/lib/demo-clock";
 import { CountdownPill } from "@/components/domain/CountdownPill";
 import { MealCard } from "@/components/domain/MealCard";
@@ -109,6 +109,7 @@ export default function TonightPage() {
   const user = session.data?.user;
   const noHostel = Boolean(session.data && !session.data.user.hostel_id);
   const hostels = useHostels(session.isSuccess && noHostel);
+  const swiggyStatus = useSwiggyStatus(session.isSuccess && Boolean(user?.hostel_id));
   const tonight = useTonight(demoAt, session.isSuccess && Boolean(user?.hostel_id));
 
   useEffect(
@@ -156,18 +157,35 @@ export default function TonightPage() {
           />
         );
       }
+      if (!user?.college_id) {
+        return (
+          <EmptyState
+            icon={<Info className="size-6" aria-hidden="true" />}
+            title="Choose your college first"
+            body="Your college determines which hostel options are available."
+            action={
+              <Link
+                to="/onboarding/college"
+                className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+              >
+                Choose college
+              </Link>
+            }
+          />
+        );
+      }
       if ((hostels.data?.length ?? 0) === 0) {
         return (
           <EmptyState
             icon={<Info className="size-6" aria-hidden="true" />}
-            title="Your campus mess isn't set up yet"
-            body="Your college is selected, but no hostel menu is configured on Mess Mode yet. Your profile and skip list are saved; check back after the campus team publishes the menu."
+            title="Your hostel isn't listed yet"
+            body="Enter the real name of your hostel to continue. We'll assign a closing time, and live Swiggy options can still appear when your campus menu isn't published."
             action={
               <Link
-                to="/profile"
+                to="/onboarding/hostel"
                 className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
               >
-                Open profile
+                Add hostel
               </Link>
             }
           />
@@ -215,6 +233,10 @@ export default function TonightPage() {
     const recommendations = data.recommendations || [];
     const hasRecs = recommendations.length > 0;
     const hasVerifiedTotals = recommendations.every((rec) => rec.estimated_total != null);
+    const recommendationHeading =
+      data.verdict === "no_menu"
+        ? data.provider_mode === "swiggy" ? "Live Swiggy options" : "Demo options"
+        : "Three ways out";
     return (
       <>
         <VerdictCard
@@ -223,14 +245,26 @@ export default function TonightPage() {
           closeAt={data.mess_close_at}
           note={data.recommendations_note || ""}
         />
+        {data.verdict === "no_menu" && !hasRecs && swiggyStatus.data?.linked === false ? (
+          <div className="mt-4 text-center">
+            <Link
+              to="/onboarding/swiggy"
+              className="inline-flex min-h-11 items-center rounded-control bg-orange px-4 font-semibold text-cream focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange"
+            >
+              Connect Swiggy
+            </Link>
+          </div>
+        ) : null}
         {data.feedback_prompt && data.nudge_id ? (
           <FeedbackPrompt nudgeId={data.nudge_id} />
         ) : null}
         {(data.verdict === "skip" || hasRecs) && recommendations.length > 0 ? (
-          <section className="mt-6" aria-label="Three ways out">
-            <SectionLabel>Three ways out</SectionLabel>
+          <section className="mt-6" aria-label={recommendationHeading}>
+            <SectionLabel>{recommendationHeading}</SectionLabel>
             <p className="mb-3 text-xs leading-relaxed text-muted">
-              {hasVerifiedTotals
+              {data.verdict === "no_menu"
+                ? "No campus menu is published. These are real Swiggy options priced against your saved all-in cap."
+                : hasVerifiedTotals
                 ? data.provider_mode === "mock"
                   ? "Estimated totals include delivery and taxes and fit your saved all-in cap."
                   : "Live Swiggy totals include delivery and taxes and fit your saved all-in cap."
@@ -259,7 +293,17 @@ export default function TonightPage() {
         ) : null}
       </>
     );
-  }, [session.error, session.isPending, session.isError, noHostel, hostels, tonight, setSelectedRec]);
+  }, [
+    session.error,
+    session.isPending,
+    session.isError,
+    noHostel,
+    hostels,
+    tonight,
+    swiggyStatus.data?.linked,
+    user?.college_id,
+    setSelectedRec,
+  ]);
 
   return (
     <AppShell>

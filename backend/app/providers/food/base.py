@@ -17,7 +17,7 @@ class MealCandidate:
     item_name: str
     price: int
     eta_min: int
-    rating: float
+    rating: float | None
     estimated_to_pay: int | None = None
     diet: str = "veg"  # veg | nonveg | unknown
     deep_link: str | None = None
@@ -38,8 +38,8 @@ class Cart:
     restaurant_name: str
     items: list[CartLine]
     item_total: int
-    delivery_fee: int
-    taxes: int
+    delivery_fee: int | None
+    taxes: int | None
     to_pay: int
     eta_min: int
     address_label: str
@@ -70,8 +70,10 @@ class Cart:
             restaurant_name=data.get("restaurant_name", ""),
             items=[CartLine(**i) for i in data.get("items", [])],
             item_total=int(data.get("item_total", 0)),
-            delivery_fee=int(data.get("delivery_fee", 0)),
-            taxes=int(data.get("taxes", 0)),
+            delivery_fee=(
+                int(data["delivery_fee"]) if data.get("delivery_fee") is not None else None
+            ),
+            taxes=int(data["taxes"]) if data.get("taxes") is not None else None,
             to_pay=int(data.get("to_pay", 0)),
             eta_min=int(data.get("eta_min", 0)),
             address_label=data.get("address_label", ""),

@@ -308,14 +308,39 @@ export function useUpdateMe() {
   return useMutation({
     mutationFn: (payload: MeUpdate) => api<Me>("/v1/me", { method: "PATCH", body: payload }),
     onSuccess: (me) => {
+      const previousCollegeId = qc.getQueryData<Bootstrap>(qk.session)?.user.college_id;
       qc.setQueryData<Bootstrap>(qk.session, (old) => {
         if (!old) return old;
         return {
           ...old,
           user: me,
           onboarded: me.onboarded,
-          next_step: me.onboarded ? "home" : old.next_step,
+          next_step: !me.college_id
+            ? "college"
+            : !me.hostel_id
+              ? "hostel"
+              : me.onboarded
+                ? "home"
+                : old.next_step,
         };
+      });
+      if (previousCollegeId !== me.college_id) qc.setQueryData<Hostel[]>(qk.hostels, []);
+      void qc.invalidateQueries({ queryKey: qk.session });
+      void qc.invalidateQueries({ queryKey: qk.hostels });
+      void qc.invalidateQueries({ queryKey: qk.tonightAll });
+    },
+  });
+}
+
+export function useCreateHostel() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) =>
+      api<Hostel>("/v1/hostels", { method: "POST", body: { name } }),
+    onSuccess: (hostel) => {
+      qc.setQueryData<Hostel[]>(qk.hostels, (current) => {
+        const hostels = current ?? [];
+        return hostels.some((item) => item.id === hostel.id) ? hostels : [...hostels, hostel];
       });
       void qc.invalidateQueries({ queryKey: qk.session });
       void qc.invalidateQueries({ queryKey: qk.tonightAll });

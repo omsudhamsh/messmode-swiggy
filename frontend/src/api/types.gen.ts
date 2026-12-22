@@ -118,7 +118,8 @@ export interface paths {
         /** List Hostels */
         get: operations["list_hostels_v1_hostels_get"];
         put?: never;
-        post?: never;
+        /** Add Hostel */
+        post: operations["add_hostel_v1_hostels_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -640,9 +641,9 @@ export interface components {
             /** Item Total */
             item_total: number;
             /** Delivery Fee */
-            delivery_fee: number;
+            delivery_fee?: number | null;
             /** Taxes */
-            taxes: number;
+            taxes?: number | null;
             /** To Pay */
             to_pay: number;
             /** Eta Min */
@@ -827,6 +828,11 @@ export interface components {
              * Format: date-time
              */
             time: string;
+        };
+        /** HostelCreate */
+        HostelCreate: {
+            /** Name */
+            name: string;
         };
         /** HostelOut */
         HostelOut: {
@@ -1135,7 +1141,7 @@ export interface components {
             /** Eta Min */
             eta_min: number;
             /** Rating */
-            rating: number;
+            rating?: number | null;
             /** Arrives By */
             arrives_by?: string | null;
             /** Deep Link */
@@ -1628,6 +1634,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HostelsOut"];
+                };
+            };
+        };
+    };
+    add_hostel_v1_hostels_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostelCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostelOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -150,6 +151,8 @@ class SwiggyFoodProvider:
     async def _run_batch(
         self, token: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool
     ) -> list[ToolOutput]:
+        from mcp import types
+
         ClientSession, create_http, streamable = self._sdk()
         outputs: list[ToolOutput] = []
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
@@ -162,7 +165,22 @@ class SwiggyFoodProvider:
                 ClientSession(read_stream, write_stream) as session,
             ):
                 await session.initialize()
+                available: set[str] = set()
+                cursor: str | None = None
+                while True:
+                    params = types.PaginatedRequestParams(cursor=cursor) if cursor else None
+                    response = await session.list_tools(params=params)
+                    available.update(tool.name for tool in response.tools)
+                    cursor = response.next_cursor
+                    if not cursor:
+                        break
                 for name, args in calls:
+                    if name not in available:
+                        message = f"Swiggy does not provide the required `{name}` capability."
+                        if tolerant:
+                            outputs.append(ToolOutput(name, error=message))
+                            continue
+                        raise AppError("MCP_CAPABILITY_UNAVAILABLE", message, 502)
                     try:
                         result = await session.call_tool(name, args)
                     except Exception as exc:
@@ -301,12 +319,14 @@ class SwiggyFoodProvider:
     @classmethod
     def _rupees(cls, value: Any) -> int | None:
         number = cls._as_float(value)
-        return round(number) if number is not None else None
+        return math.ceil(number) if number is not None and number >= 0 else None
 
     @classmethod
     def _as_int(cls, value: Any) -> int | None:
         number = cls._as_float(value)
-        return round(number) if number is not None else None
+        if number is None or not number.is_integer():
+            return None
+        return int(number)
 
     @classmethod
     def _text(cls, value: Any) -> str | None:
@@ -320,18 +340,18 @@ class SwiggyFoodProvider:
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
-            return round(value) if value > 0 else None
+            return math.ceil(value) if value > 0 else None
         if isinstance(value, str):
-            match = re.search(r"\d+", value)
-            if match:
-                minutes = int(match.group())
+            matches = re.findall(r"\d+", value)
+            if matches:
+                minutes = int(matches[-1])
                 return minutes or None
         return None
 
     @classmethod
-    def _rating(cls, value: Any) -> float:
+    def _rating(cls, value: Any) -> float | None:
         number = cls._as_float(value)
-        return number if number and number > 0 else 0.0
+        return number if number and number > 0 else None
 
     @staticmethod
     def _is_true(value: Any) -> bool:
@@ -388,15 +408,18 @@ class SwiggyFoodProvider:
             restaurant_id = cls._text(raw.get("id"))
             if not restaurant_id:
                 continue
-            status = (cls._text(raw.get("availabilityStatus")) or "OPEN").upper()
+            name = cls._text(raw.get("name"))
+            status = (cls._text(raw.get("availabilityStatus")) or "").upper()
+            if not name or status != "OPEN":
+                continue
             meta[restaurant_id] = {
                 "id": restaurant_id,
-                "name": cls._text(raw.get("name")) or "Swiggy restaurant",
+                "name": name,
                 "rating": cls._rating(raw.get("avgRating")),
                 "eta": cls._eta_minutes(raw.get("deliveryTimeMinutes"))
                 or cls._eta_minutes(raw.get("deliveryTimeRange")),
                 "area": cls._text(raw.get("areaName")),
-                "open": status == "OPEN",
+                "open": True,
             }
         return meta
 
@@ -512,13 +535,16 @@ class SwiggyFoodProvider:
             if output.error or not isinstance(output.data, dict):
                 continue
             restaurant = output.data.get("restaurant") or {}
+            name = self._text(restaurant.get("name"))
+            if not name or not self._is_true(restaurant.get("isOpen")):
+                continue
             meta[restaurant_id] = {
                 "id": restaurant_id,
-                "name": self._text(restaurant.get("name")) or "Swiggy restaurant",
+                "name": name,
                 "rating": self._rating(restaurant.get("avgRating")),
                 "eta": self._eta_minutes(restaurant.get("deliveryTime")),
                 "area": self._text(restaurant.get("areaName")),
-                "open": bool(restaurant.get("isOpen", True)),
+                "open": True,
             }
         return meta
 
@@ -544,19 +570,19 @@ class SwiggyFoodProvider:
         existing = await self._call_tool(user.id, "get_food_cart", {"addressId": address_id})
         existing_payload = self._cart_payload(existing)
         existing_items = existing_payload.get("items")
-        if isinstance(existing_items, list) and existing_items:
-            allowed = {candidate.item_id for candidate in candidates}
-            existing_ids = {
-                self._text(item.get("menu_item_id"))
-                for item in existing_items
-                if isinstance(item, dict)
-            }
-            if not existing_ids or not existing_ids.issubset(allowed):
-                raise AppError(
-                    "SWIGGY_CART_BUSY",
-                    "Your Swiggy cart already has items. Clear it in the Swiggy app, then refresh tonight's picks.",
-                    409,
-                )
+        if not isinstance(existing_items, list):
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy couldn't verify your existing cart. Try again.",
+                502,
+                retryable=True,
+            )
+        if existing_items:
+            raise AppError(
+                "SWIGGY_CART_BUSY",
+                "Your Swiggy cart already has items. Clear it in the Swiggy app, then refresh tonight's picks.",
+                409,
+            )
 
         calls = [
             (
@@ -571,7 +597,20 @@ class SwiggyFoodProvider:
             )
             for candidate in candidates
         ]
-        outputs = await self._call_tools(user.id, calls, tolerant=True)
+        try:
+            outputs = await self._call_tools(user.id, calls, tolerant=True)
+        except AppError:
+            try:
+                await self._call_tool(user.id, "flush_food_cart", {})
+            except AppError as cleanup_error:
+                logger.error("Could not clear the temporary Swiggy quote cart after a failed quote.")
+                raise AppError(
+                    "SWIGGY_CART_CLEANUP_FAILED",
+                    "Swiggy could not clear a temporary quote from your cart. Check your Swiggy cart before retrying.",
+                    502,
+                    retryable=True,
+                ) from cleanup_error
+            raise
 
         quoted: list[MealCandidate] = []
         priced = 0
@@ -586,13 +625,14 @@ class SwiggyFoodProvider:
                 failures += 1
                 continue
             to_pay = self._rupees(pricing.get("to_pay"))
-            if to_pay is None:
+            item_total = self._rupees(pricing.get("item_total"))
+            if to_pay is None or item_total is None:
                 failures += 1
                 continue
             priced += 1
             if to_pay > max_price:
                 continue
-            candidate.price = self._rupees(pricing.get("item_total")) or candidate.price
+            candidate.price = item_total
             candidate.estimated_to_pay = to_pay
             candidate.raw["quoted_to_pay"] = to_pay
             candidate.raw["cart_id"] = self._text(payload.get("cart_id"))
@@ -607,10 +647,7 @@ class SwiggyFoodProvider:
             )
 
         # Leave the connected account with an empty cart: quotes must not look like a user cart.
-        try:
-            await self._call_tool(user.id, "flush_food_cart", {})
-        except AppError:
-            logger.info("Could not flush the quoted Swiggy cart; the next quote may be skipped.")
+        await self._call_tool(user.id, "flush_food_cart", {})
         return quoted
 
     async def search_meals(self, user: Any, query: MealQuery) -> list[MealCandidate]:
@@ -705,6 +742,15 @@ class SwiggyFoodProvider:
                     409,
                 )
             if errors and not candidates:
+                unavailable = [
+                    error for error in errors if "does not provide the required" in error
+                ]
+                if unavailable:
+                    raise AppError(
+                        "MCP_CAPABILITY_UNAVAILABLE",
+                        " ".join(dict.fromkeys(unavailable)),
+                        502,
+                    )
                 raise AppError(
                     "MCP_UPSTREAM",
                     "Swiggy search returned no usable results. Try again.",
@@ -738,7 +784,23 @@ class SwiggyFoodProvider:
         else:
             address_label = self._text(candidate.raw.get("address_label")) or "Swiggy saved address"
 
-        update = await self._call_tool(
+        existing = await self._call_tool(user.id, "get_food_cart", {"addressId": address_id})
+        existing_items = self._cart_payload(existing).get("items")
+        if not isinstance(existing_items, list):
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy couldn't verify your existing cart. Try again.",
+                502,
+                retryable=True,
+            )
+        if existing_items:
+            raise AppError(
+                "SWIGGY_CART_BUSY",
+                "Your Swiggy cart already has items. Clear it in the Swiggy app, then try again.",
+                409,
+            )
+
+        await self._call_tool(
             user.id,
             "update_food_cart",
             {
@@ -757,31 +819,49 @@ class SwiggyFoodProvider:
         payload = self._cart_payload(data)
         pricing = payload.get("pricing")
         if not isinstance(pricing, dict):
-            payload = self._cart_payload(update)
-            pricing = payload.get("pricing")
-        if not isinstance(pricing, dict):
-            raise AppError("MCP_UPSTREAM", "Swiggy didn't return cart totals. Try again.", 502, retryable=True)
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy didn't return the current cart total. Try again.",
+                502,
+                retryable=True,
+            )
 
         to_pay = self._rupees(pricing.get("to_pay"))
-        if to_pay is None:
+        item_total = self._rupees(pricing.get("item_total"))
+        if to_pay is None or item_total is None:
             raise AppError("MCP_UPSTREAM", "Swiggy didn't return a cart total. Try again.", 502, retryable=True)
-        item_total = self._rupees(pricing.get("item_total")) or candidate.price
-        delivery_fee = self._rupees(pricing.get("delivery_charge")) or 0
-        taxes = self._rupees(pricing.get("taxes_and_charges")) or 0
+        delivery_fee = self._rupees(pricing.get("delivery_charge"))
+        taxes = self._rupees(pricing.get("taxes_and_charges"))
 
         cart_items: list[CartLine] = []
-        for raw in payload.get("items") or []:
-            if not isinstance(raw, dict):
-                continue
-            name = self._text(raw.get("name")) or candidate.item_name
-            qty = self._as_int(raw.get("quantity")) or 1
+        actual_items = payload.get("items")
+        if not isinstance(actual_items, list) or not actual_items:
+            raise AppError("MCP_UPSTREAM", "Swiggy didn't return the selected cart item.", 502, retryable=True)
+        selected_items = [
+            raw for raw in actual_items
+            if isinstance(raw, dict) and self._text(raw.get("menu_item_id")) == candidate.item_id
+        ]
+        if len(selected_items) != 1 or len(actual_items) != 1:
+            raise AppError(
+                "SWIGGY_CART_CHANGED",
+                "Swiggy's cart doesn't match the selected menu item. Refresh tonight's picks.",
+                409,
+            )
+        for raw in selected_items:
+            name = self._text(raw.get("name"))
+            qty = self._as_int(raw.get("quantity"))
             unit_price = self._rupees(raw.get("final_price"))
             if unit_price is None:
                 line_total = self._rupees(raw.get("total")) or self._rupees(raw.get("subtotal"))
-                unit_price = round(line_total / qty) if line_total is not None and qty else None
-            cart_items.append(CartLine(name=name, qty=qty, price=unit_price or candidate.price))
-        if not cart_items:
-            cart_items = [CartLine(name=candidate.item_name, qty=1, price=candidate.price)]
+                unit_price = math.ceil(line_total / qty) if line_total is not None and qty else None
+            if not name or qty != 1 or unit_price is None:
+                raise AppError(
+                    "MCP_UPSTREAM",
+                    "Swiggy didn't return one selected item with a valid name, quantity, and price.",
+                    502,
+                    retryable=True,
+                )
+            cart_items.append(CartLine(name=name, qty=qty, price=unit_price))
 
         restaurant = payload.get("restaurant") if isinstance(payload.get("restaurant"), dict) else {}
         restaurant_name = self._text(restaurant.get("name")) or candidate.restaurant_name
@@ -804,6 +884,13 @@ class SwiggyFoodProvider:
                 "cart_id": cart_id,
                 "item_id": candidate.item_id,
                 "restaurant_id": candidate.restaurant_id,
+                "cart_items": [
+                    {
+                        "menu_item_id": self._text(raw.get("menu_item_id")),
+                        "quantity": self._as_int(raw.get("quantity")),
+                    }
+                    for raw in selected_items
+                ],
                 "cart_variants": candidate.raw.get("cart_variants") or {},
                 "quoted_to_pay": candidate.estimated_to_pay,
                 "available_payment_methods": data.get("availablePaymentMethods")
@@ -811,6 +898,55 @@ class SwiggyFoodProvider:
                 else None,
             },
         )
+
+    async def _verify_cart_before_order(self, user: Any, cart: Cart, address_id: str) -> None:
+        data = await self._call_tool(user.id, "get_food_cart", {"addressId": address_id})
+        payload = self._cart_payload(data)
+        pricing = payload.get("pricing")
+        actual_items = payload.get("items")
+        if not isinstance(pricing, dict) or not isinstance(actual_items, list):
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy couldn't verify the current cart before checkout.",
+                502,
+                retryable=True,
+            )
+        actual_total = self._rupees(pricing.get("to_pay"))
+        actual_item_total = self._rupees(pricing.get("item_total"))
+        actual_delivery_fee = self._rupees(pricing.get("delivery_charge"))
+        actual_taxes = self._rupees(pricing.get("taxes_and_charges"))
+        expected_items = cart.raw.get("cart_items")
+        actual_lines = [
+            {
+                "menu_item_id": self._text(item.get("menu_item_id")),
+                "quantity": self._as_int(item.get("quantity")),
+            }
+            for item in actual_items
+            if isinstance(item, dict)
+        ]
+        restaurant = payload.get("restaurant")
+        actual_restaurant_id = (
+            self._text(restaurant.get("id")) if isinstance(restaurant, dict) else None
+        )
+        if (
+            actual_total != cart.to_pay
+            or actual_item_total != cart.item_total
+            or (
+                cart.delivery_fee is not None
+                and actual_delivery_fee != cart.delivery_fee
+            )
+            or (cart.taxes is not None and actual_taxes != cart.taxes)
+            or actual_lines != expected_items
+            or (
+                actual_restaurant_id is not None
+                and actual_restaurant_id != cart.restaurant_id
+            )
+        ):
+            raise AppError(
+                "SWIGGY_CART_CHANGED",
+                "Your Swiggy cart or its total changed. Review the cart again before ordering.",
+                409,
+            )
 
     async def _cod_method(self, user: Any, address_id: str) -> str:
         data = await self._call_tool(user.id, "get_payment_options", {"addressId": address_id})
@@ -838,6 +974,7 @@ class SwiggyFoodProvider:
         address_id = self._text(cart.raw.get("address_id"))
         if not address_id:
             address_id = (await self._default_address(user))["id"]
+        await self._verify_cart_before_order(user, cart, address_id)
         method = await self._cod_method(user, address_id)
         data = await self._call_tool(
             user.id,
@@ -852,13 +989,31 @@ class SwiggyFoodProvider:
                 retryable=True,
             )
         order_id = self._text(data.get("orderId"))
-        status = self._text(data.get("status")) or "placed"
+        status = self._text(data.get("status")) or ""
         normalized = (self._text(data.get("normalizedStatus")) or "").lower()
+        if status.lower() in {"failed", "failure", "cancelled", "canceled", "rejected", "error"}:
+            raise AppError(
+                "ORDER_NOT_CONFIRMED",
+                "Swiggy didn't confirm the order. Check Activity before trying again.",
+                502,
+                retryable=True,
+            )
         if normalized == "pending" or status.upper() == "PENDING_PAYMENT":
             raise AppError(
                 "PAYMENT_PENDING",
                 "Swiggy is waiting for payment. Complete it in the Swiggy app, then check Activity.",
                 409,
+                retryable=True,
+            )
+        if normalized not in {"success", "confirmed", "placed", "accepted", "order_placed"} and status.upper() not in {
+            "CONFIRMED",
+            "PLACED",
+            "ACCEPTED",
+        }:
+            raise AppError(
+                "ORDER_NOT_CONFIRMED",
+                "Swiggy didn't confirm the order. Check Activity before trying again.",
+                502,
                 retryable=True,
             )
         if not order_id:
@@ -901,6 +1056,9 @@ class SwiggyFoodProvider:
         for raw in orders:
             if not isinstance(raw, dict):
                 continue
+            order_status = (self._text(raw.get("orderStatus")) or "").lower()
+            if order_status in {"failed", "cancelled", "canceled", "rejected"}:
+                continue
             if cart is not None:
                 restaurant_id = self._text(raw.get("restaurantId"))
                 if restaurant_id and cart.restaurant_id and restaurant_id != cart.restaurant_id:
@@ -914,7 +1072,7 @@ class SwiggyFoodProvider:
             return PlacedOrder(
                 provider=self.name,
                 provider_order_id=order_id,
-                status=(self._text(raw.get("orderStatus")) or "placed").lower(),
+                status=order_status or "placed",
                 raw={"recovered": True, "order": raw, "reference": reference},
             )
         return None

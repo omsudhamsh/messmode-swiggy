@@ -109,10 +109,10 @@ export function MealSheet({ rec, closeAt, maxPrice, onClose }: MealSheetProps) {
               <dt>Items</dt><dd>{inr(cart.item_total)}</dd>
             </div>
             <div className="flex justify-between gap-3 text-ink-2">
-              <dt>Delivery fee</dt><dd>{inr(cart.delivery_fee)}</dd>
+              <dt>Delivery fee</dt><dd>{cart.delivery_fee == null ? "Included in total" : inr(cart.delivery_fee)}</dd>
             </div>
             <div className="flex justify-between gap-3 text-ink-2">
-              <dt>Taxes</dt><dd>{inr(cart.taxes)}</dd>
+              <dt>Taxes</dt><dd>{cart.taxes == null ? "Included in total" : inr(cart.taxes)}</dd>
             </div>
             <div className="flex justify-between gap-3 border-t border-line pt-2 font-bold text-ink">
               <dt>Total to pay</dt><dd>{inr(cart.to_pay)}</dd>

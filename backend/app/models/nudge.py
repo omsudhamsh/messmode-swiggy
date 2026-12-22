@@ -18,7 +18,9 @@ class Nudge(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    menu_id: Mapped[str] = mapped_column(ForeignKey("menus.id", ondelete="CASCADE"), nullable=False)
+    menu_id: Mapped[str | None] = mapped_column(
+        ForeignKey("menus.id", ondelete="CASCADE"), nullable=True
+    )
     service_date: Mapped[date] = mapped_column(Date, nullable=False)
     meal_slot: Mapped[str] = mapped_column(String(12), nullable=False, default="dinner")
     trigger_type: Mapped[str] = mapped_column(String(16), nullable=False, default="dislike")

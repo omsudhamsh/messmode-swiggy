@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from app.core.errors import AppError
 from app.core.time import today_ist, utcnow_naive
-from app.models.core import User, UserDislike
+from app.models.core import Hostel, User, UserDislike
 from app.models.nudge import Nudge, Recommendation
 from app.models.ops import Event, JobRun, PushSubscription, SwiggyLink
 from app.providers.food.swiggy import SwiggyFoodProvider
@@ -139,7 +139,15 @@ def test_tonight_repeat_trigger_on_friday_and_dislike_priority(client) -> None:
         headers=headers,
         json={"dish_ids": ["d_paneer_butter_masala", "d_veg_biryani", "d_bitter_gourd_fry"]},
     )
-    client.patch("/v1/me", headers=headers, json={"hostel_id": "h_block_a", "avoid_repeats": True})
+    client.patch(
+        "/v1/me",
+        headers=headers,
+        json={
+            "college_id": "aicte:1-46228238957",
+            "hostel_id": "h_block_a",
+            "avoid_repeats": True,
+        },
+    )
     body = get_tonight(client, headers, day=fri, hour=18, minute=5)
     assert body["verdict"] == "skip"
     assert body["trigger"]["type"] == "repeat"
@@ -562,3 +570,70 @@ def test_auto_provider_uses_live_swiggy_for_linked_users(make_client, monkeypatc
     assert rec["item"] == "Live Veg Thali"
     assert rec["estimated_total"] == 99
     assert rec["price"] == 85
+
+
+def test_linked_student_gets_live_swiggy_options_without_campus_menu(make_client, monkeypatch) -> None:
+    c = make_client(food_provider="auto")
+    headers = auth_headers(c)
+
+    async def setup(db):
+        hostel = await db.get(Hostel, "h_block_a")
+        hostel.mess_close_time = "22:00"
+        db.add(
+            SwiggyLink(
+                user_id="u_demo_aarav",
+                access_token_enc="enc-access",
+                refresh_token_enc="enc-refresh",
+                expires_at=utcnow_naive() + timedelta(days=4),
+                scope="mcp:tools",
+                status="active",
+            )
+        )
+
+    run_db(c, setup)
+
+    from app.providers.food.base import MealCandidate, MealQuery
+
+    async def live_search(self, user, query: MealQuery):
+        assert query.max_price == user.max_price
+        return [
+            MealCandidate(
+                provider="swiggy",
+                restaurant_id="live_restaurant",
+                restaurant_name="Live Kitchen",
+                item_id="live_menu_item",
+                item_name="Actual Swiggy Rice Bowl",
+                price=100,
+                eta_min=25,
+                rating=4.4,
+                estimated_to_pay=115,
+            )
+        ]
+
+    monkeypatch.setattr(SwiggyFoodProvider, "search_meals", live_search)
+    service_date = thursday(this_week() + timedelta(days=7))
+    body = get_tonight(c, headers, day=service_date, hour=20, minute=0)
+
+    assert body["verdict"] == "no_menu"
+    assert body["menu_published"] is False
+    assert body["mess_close_at"] == "22:00"
+    assert body["provider_mode"] == "swiggy"
+    assert body["recommendations"][0]["provider"] == "swiggy"
+    assert body["recommendations"][0]["restaurant_name"] == "Live Kitchen"
+    assert body["recommendations"][0]["item"] == "Actual Swiggy Rice Bowl"
+    assert body["recommendations"][0]["estimated_total"] == 115
+    assert "No campus mess menu is published" in body["recommendations_note"]
+
+    async def get_browse_nudge(db):
+        return (
+            await db.execute(
+                select(Nudge).where(
+                    Nudge.user_id == "u_demo_aarav",
+                    Nudge.service_date == service_date,
+                )
+            )
+        ).scalar_one()
+
+    browse_nudge = run_db(c, get_browse_nudge)
+    assert browse_nudge.menu_id is None
+    assert browse_nudge.status == "draft"

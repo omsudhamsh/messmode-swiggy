@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -192,6 +193,16 @@ def test_search_meals_never_clobbers_an_existing_swiggy_cart(tmp_path) -> None:
     assert not [name for name, _ in provider.calls if name == "update_food_cart"]
 
 
+def test_search_meals_surfaces_quote_cart_cleanup_failure(tmp_path) -> None:
+    provider = _search_provider(tmp_path)
+    provider.responses["flush_food_cart"] = RuntimeError("cart flush failed")
+
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider.search_meals(USER, _query()))
+
+    assert exc.value.code == "MCP_UPSTREAM"
+
+
 def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> None:
     settings = make_settings(tmp_path)
     cart_payload = {
@@ -213,9 +224,18 @@ def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> No
         "addressId": "a1",
         "availablePaymentMethods": ["Cash"],
     }
+    cart_reads = 0
+
+    def get_cart(_args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal cart_reads
+        cart_reads += 1
+        if cart_reads == 1:
+            return {"data": {"items": []}}
+        return cart_payload
+
     provider = FakeSwiggy(
         settings,
-        {"update_food_cart": cart_payload, "get_food_cart": cart_payload},
+        {"update_food_cart": cart_payload, "get_food_cart": get_cart},
     )
     candidate = MealCandidate(
         provider="swiggy",
@@ -246,8 +266,54 @@ def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> No
     assert update_call["cartItems"] == [{"menu_item_id": "m1", "quantity": 1}]
     assert update_call["addressId"] == "a1"
     assert "items" not in update_call
-    get_call = next(args for name, args in provider.calls if name == "get_food_cart")
-    assert get_call == {"addressId": "a1", "restaurantName": "Live Kitchen"}
+    get_calls = [args for name, args in provider.calls if name == "get_food_cart"]
+    assert get_calls == [
+        {"addressId": "a1"},
+        {"addressId": "a1", "restaurantName": "Live Kitchen"},
+    ]
+
+
+def test_build_cart_does_not_invent_fee_breakdown_or_item_price(tmp_path) -> None:
+    payload = {
+        "data": {
+            "cart_id": "cart_10",
+            "restaurant": {"id": "r1", "name": "Live Kitchen"},
+            "items": [
+                {"menu_item_id": "m1", "name": "Veg Thali", "quantity": 1, "final_price": 91}
+            ],
+            "pricing": {"item_total": 91, "to_pay": 108},
+        }
+    }
+    reads = 0
+
+    def get_cart(_args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        return {"data": {"items": []}} if reads == 1 else payload
+
+    provider = FakeSwiggy(
+        make_settings(tmp_path),
+        {"get_food_cart": get_cart, "update_food_cart": payload},
+    )
+    candidate = MealCandidate(
+        provider="swiggy",
+        restaurant_id="r1",
+        restaurant_name="Live Kitchen",
+        item_id="m1",
+        item_name="Veg Thali",
+        price=90,
+        eta_min=25,
+        rating=None,
+        estimated_to_pay=107,
+        raw={"address_id": "a1", "address_label": "Hostel Block A"},
+    )
+
+    cart = asyncio.run(provider.build_cart(USER, candidate))
+
+    assert cart.items[0].price == 91
+    assert cart.delivery_fee is None
+    assert cart.taxes is None
+    assert cart.to_pay == 108
 
 
 def _cart() -> Cart:
@@ -262,14 +328,34 @@ def _cart() -> Cart:
         to_pay=107,
         eta_min=25,
         address_label="Hostel Block A",
-        raw={"address_id": "a1"},
+        raw={
+            "address_id": "a1",
+            "item_id": "m1",
+            "cart_items": [{"menu_item_id": "m1", "quantity": 1}],
+        },
     )
+
+
+def _current_cart_payload(*, total: int = 107, item_id: str = "m1") -> dict[str, Any]:
+    return {
+        "data": {
+            "restaurant": {"id": "r1", "name": "Live Kitchen"},
+            "items": [{"menu_item_id": item_id, "name": "Veg Thali", "quantity": 1, "final_price": 90}],
+            "pricing": {
+                "item_total": 90,
+                "delivery_charge": 12,
+                "taxes_and_charges": 5,
+                "to_pay": total,
+            },
+        }
+    }
 
 
 def test_place_order_uses_payment_options_and_documented_arguments(tmp_path) -> None:
     provider = FakeSwiggy(
         make_settings(tmp_path),
         {
+            "get_food_cart": _current_cart_payload(),
             "get_payment_options": {
                 "cod": {"available": True, "id": "Cash", "displayName": "Cash"},
                 "allMethods": [{"id": "Cash", "displayName": "Cash"}],
@@ -294,6 +380,7 @@ def test_place_order_does_not_claim_success_for_pending_upi(tmp_path) -> None:
     provider = FakeSwiggy(
         make_settings(tmp_path),
         {
+            "get_food_cart": _current_cart_payload(),
             "get_payment_options": {"cod": {"available": True, "id": "Cash", "displayName": "Cash"}},
             "place_food_order": {
                 "orderId": "ord_pending",
@@ -307,10 +394,27 @@ def test_place_order_does_not_claim_success_for_pending_upi(tmp_path) -> None:
     assert exc.value.code == "PAYMENT_PENDING"
 
 
+def test_place_order_rejects_unconfirmed_provider_status(tmp_path) -> None:
+    provider = FakeSwiggy(
+        make_settings(tmp_path),
+        {
+            "get_food_cart": _current_cart_payload(),
+            "get_payment_options": {"cod": {"available": True, "id": "Cash"}},
+            "place_food_order": {"orderId": "ord_failed", "status": "FAILED"},
+        },
+    )
+
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider.place_order(USER, _cart(), "cash", "intent_1"))
+
+    assert exc.value.code == "ORDER_NOT_CONFIRMED"
+
+
 def test_place_order_refuses_unavailable_cod(tmp_path) -> None:
     provider = FakeSwiggy(
         make_settings(tmp_path),
         {
+            "get_food_cart": _current_cart_payload(),
             "get_payment_options": {
                 "cod": {"available": False, "id": "Cash", "displayName": "Cash"},
                 "allMethods": [{"id": "UPI", "displayName": "UPI"}],
@@ -320,6 +424,20 @@ def test_place_order_refuses_unavailable_cod(tmp_path) -> None:
     with pytest.raises(AppError) as exc:
         asyncio.run(provider.place_order(USER, _cart(), "cash", "intent_1"))
     assert exc.value.code == "PAYMENT_UNAVAILABLE"
+    assert not [name for name, _ in provider.calls if name == "place_food_order"]
+
+
+def test_place_order_refuses_cart_changed_since_confirmation(tmp_path) -> None:
+    provider = FakeSwiggy(
+        make_settings(tmp_path),
+        {
+            "get_food_cart": _current_cart_payload(total=150),
+            "get_payment_options": {"cod": {"available": True, "id": "Cash"}},
+        },
+    )
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider.place_order(USER, _cart(), "cash", "intent_1"))
+    assert exc.value.code == "SWIGGY_CART_CHANGED"
     assert not [name for name, _ in provider.calls if name == "place_food_order"]
 
 
@@ -380,6 +498,138 @@ def test_envelope_unwrapping_and_error_detection() -> None:
     assert SwiggyFoodProvider._unwrap(parsed) == {"restaurants": [{"id": "r1"}]}
     with pytest.raises(RuntimeError, match="boom"):
         SwiggyFoodProvider._unwrap({"success": False, "error": {"message": "boom"}})
+
+
+def test_mcp_batch_uses_oauth_bearer_and_checks_server_tool_list(tmp_path, monkeypatch) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=None)
+    observed: dict[str, Any] = {}
+
+    class AsyncContext:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class FakeSession(AsyncContext):
+        def __init__(self, *_args):
+            pass
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self, *, params=None):
+            cursor = params.cursor if params else None
+            observed.setdefault("listed_cursors", []).append(cursor)
+            return SimpleNamespace(
+                tools=[SimpleNamespace(name="get_addresses")] if cursor else [],
+                next_cursor=None if cursor else "next-page",
+            )
+
+        async def call_tool(self, name, args):
+            observed["called"] = (name, args)
+            return SimpleNamespace(
+                is_error=False,
+                structured_content={"success": True, "data": {"addresses": []}},
+                content=[],
+            )
+
+    def create_http(*, headers, timeout):
+        observed["headers"] = headers
+        observed["timeout"] = timeout
+        return AsyncContext()
+
+    @asynccontextmanager
+    async def streamable(_url, *, http_client):
+        yield "read", "write"
+
+    monkeypatch.setattr(provider, "_sdk", lambda: (FakeSession, create_http, streamable))
+
+    outputs = asyncio.run(
+        provider._run_batch("oauth-access-token", [("get_addresses", {"page": 1})], tolerant=False)
+    )
+
+    assert observed["headers"]["Authorization"] == "Bearer oauth-access-token"
+    assert observed["called"] == ("get_addresses", {"page": 1})
+    assert observed["listed_cursors"] == [None, "next-page"]
+    assert outputs[0].data == {"addresses": []}
+
+
+def test_call_tools_gets_linked_users_oauth_token(tmp_path, monkeypatch) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=object())
+    observed: dict[str, Any] = {}
+
+    async def get_token(_session_factory, _settings, user_id, *, force_refresh=False):
+        observed["user_id"] = user_id
+        observed["force_refresh"] = force_refresh
+        return "decrypted-linked-token"
+
+    async def run_batch(token, calls, *, tolerant):
+        observed["token"] = token
+        observed["calls"] = calls
+        return [ToolOutput("get_addresses", data={"addresses": []})]
+
+    async def skip_logging(**_kwargs):
+        return None
+
+    monkeypatch.setattr("app.providers.food.swiggy.get_valid_access_token", get_token)
+    monkeypatch.setattr(provider, "_run_batch", run_batch)
+    monkeypatch.setattr(provider, "_log_call", skip_logging)
+
+    result = asyncio.run(
+        provider._call_tools("linked-user", [("get_addresses", {"page": 1})])
+    )
+
+    assert result[0].data == {"addresses": []}
+    assert observed == {
+        "user_id": "linked-user",
+        "force_refresh": False,
+        "token": "decrypted-linked-token",
+        "calls": [("get_addresses", {"page": 1})],
+    }
+
+
+def test_mcp_batch_reports_missing_server_capability(tmp_path, monkeypatch) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=None)
+
+    class AsyncContext:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class FakeSession(AsyncContext):
+        def __init__(self, *_args):
+            pass
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self, *, params=None):
+            return SimpleNamespace(tools=[], next_cursor=None)
+
+    def create_http(*, headers, timeout):
+        return AsyncContext()
+
+    @asynccontextmanager
+    async def streamable(_url, *, http_client):
+        yield "read", "write"
+
+    monkeypatch.setattr(provider, "_sdk", lambda: (FakeSession, create_http, streamable))
+
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider._run_batch("oauth-token", [("get_addresses", {})], tolerant=False))
+    assert exc.value.code == "MCP_CAPABILITY_UNAVAILABLE"
+    assert "get_addresses" in exc.value.message
+
+
+def test_rupees_rounds_up_to_preserve_strict_budget() -> None:
+    assert SwiggyFoodProvider._rupees(120.01) == 121
+
+
+def test_eta_range_uses_conservative_upper_bound() -> None:
+    assert SwiggyFoodProvider._eta_minutes("25-35 mins") == 35
 
 
 def test_cart_variants_uses_documented_formats() -> None:

@@ -238,8 +238,12 @@ def test_college_search_and_invalid_selection(client) -> None:
     assert invalid.status_code == 422
 
 
-def test_college_without_configured_mess_can_finish_onboarding(client) -> None:
+def test_college_without_configured_mess_requires_a_hostel(client) -> None:
     headers = auth_headers(client, "student@unconfigured.edu.in")
+    without_college = client.post("/v1/hostels", headers=headers, json={"name": "North Hostel"})
+    assert without_college.status_code == 422
+    assert client.get("/v1/hostels", headers=headers).json()["items"] == []
+
     colleges = client.get(
         "/v1/colleges",
         headers=headers,
@@ -250,15 +254,8 @@ def test_college_without_configured_mess_can_finish_onboarding(client) -> None:
     selected = client.patch("/v1/me", headers=headers, json={"college_id": college_id})
     assert selected.status_code == 200 and selected.json()["hostel_id"] is None
     assert selected.json()["college_id"] == college_id
-    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "dislikes"
+    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "hostel"
     assert client.get("/v1/hostels", headers=headers).json()["items"] == []
-    # Another pilot campus's hostel must never leak into an unconfigured college.
-    other = client.patch("/v1/me", headers=headers, json={"college_id": "aicte:1-46228238957"})
-    assert other.status_code == 200
-    assert len(client.get("/v1/hostels", headers=headers).json()["items"]) == 1
-    back = client.patch("/v1/me", headers=headers, json={"college_id": college_id})
-    assert back.status_code == 200 and back.json()["hostel_id"] is None
-    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "dislikes"
 
     dislikes = client.put(
         "/v1/me/dislikes",
@@ -271,8 +268,42 @@ def test_college_without_configured_mess_can_finish_onboarding(client) -> None:
         headers=headers,
         json={"max_price": 120, "complete_onboarding": True},
     )
+    assert completed.status_code == 422 and completed.json()["error"]["message"] == "Pick your hostel first."
+
+    created = client.post("/v1/hostels", headers=headers, json={"name": "  North   Hostel  "})
+    assert created.status_code == 201
+    hostel = created.json()
+    assert hostel["name"] == "North Hostel"
+    assert hostel["campus"] == "GOVERNMENT POLYTECHNIC DIGLIPUR"
+    assert hostel["mess_close_time"] in {"21:00", "22:00", "22:30"}
+    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "hostel"
+    duplicate = client.post("/v1/hostels", headers=headers, json={"name": "north hostel"})
+    assert duplicate.status_code == 201 and duplicate.json()["id"] == hostel["id"]
+    assert duplicate.json()["mess_close_time"] == hostel["mess_close_time"]
+
+    assigned = client.patch("/v1/me", headers=headers, json={"hostel_id": hostel["id"]})
+    assert assigned.status_code == 200 and assigned.json()["hostel_name"] == "North Hostel"
+    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "budget"
+    completed = client.patch(
+        "/v1/me",
+        headers=headers,
+        json={"max_price": 120, "complete_onboarding": True},
+    )
     assert completed.status_code == 200
-    assert completed.json()["onboarded"] is True and completed.json()["hostel_id"] is None
+    assert completed.json()["onboarded"] is True and completed.json()["hostel_id"] == hostel["id"]
+
+    # Changing college clears the selected hostel and keeps hostel choices college-scoped.
+    changed = client.patch("/v1/me", headers=headers, json={"college_id": "aicte:1-46228238957"})
+    assert changed.status_code == 200 and changed.json()["hostel_id"] is None
+    assert client.post("/v1/auth/bootstrap", headers=headers).json()["next_step"] == "hostel"
+    cmr_hostel_id = client.get("/v1/hostels", headers=headers).json()["items"][0]["id"]
+    back = client.patch("/v1/me", headers=headers, json={"college_id": college_id})
+    assert back.status_code == 200 and back.json()["hostel_id"] is None
+    assert [item["id"] for item in client.get("/v1/hostels", headers=headers).json()["items"]] == [
+        hostel["id"]
+    ]
+    cross_college = client.patch("/v1/me", headers=headers, json={"hostel_id": cmr_hostel_id})
+    assert cross_college.status_code == 422
 
 
 def test_clerk_identity_links_verified_email_to_existing_user(make_client, monkeypatch) -> None:
