@@ -13,7 +13,7 @@ from app.core.time import now_ist, utcnow_naive
 from app.models.core import User
 from app.models.nudge import Nudge, Recommendation
 from app.models.order import Order, OrderIntent
-from app.providers.food.base import Cart, MealCandidate
+from app.providers.food.base import CART_CAP_RUPEES, Cart, MealCandidate
 from app.providers.food.registry import build_provider
 from app.schemas import CartItemOut, CartOut, OrderIntentOut, OrderOut
 from app.services.events import record_event
@@ -21,7 +21,6 @@ from app.services.events import record_event
 logger = logging.getLogger(__name__)
 
 INTENT_TTL_MINUTES = 15
-CART_CAP_RUPEES = 1000
 AMBIGUOUS_CODES = {"MCP_TIMEOUT", "MCP_UPSTREAM"}
 
 
@@ -212,7 +211,7 @@ async def confirm_order(
         placed = await provider.place_order(user, cart, payment_method, reference=intent.id)
     except AppError as exc:
         if exc.code in AMBIGUOUS_CODES and hasattr(provider, "recover_order"):
-            placed = await provider.recover_order(user, intent.id)  # type: ignore[attr-defined]
+            placed = await provider.recover_order(user, intent.id, cart)  # type: ignore[attr-defined]
         if placed is None:
             intent.status = "failed"
             await db.commit()

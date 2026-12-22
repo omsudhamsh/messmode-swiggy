@@ -44,7 +44,7 @@ export function MealCard({
       type="button"
       onClick={onSelect}
       aria-label={`${rankLabel(rec.rank)} pick: ${rec.item} from ${rec.restaurant_name}, meal price ${inr(rec.price)}${
-        rec.estimated_total != null ? `, estimated total ${inr(rec.estimated_total)}` : ""
+        rec.estimated_total != null ? `, total ${inr(rec.estimated_total)}` : ""
       }${
         arrives ? `, arrives by ${arrives}` : ""
       }. Review order.`}
@@ -83,7 +83,10 @@ export function MealCard({
           <span className="flex flex-col border-l border-line pl-2 text-[11px] text-forest">
             <span>{rankHint(rec.rank)}</span>
             {rec.estimated_total != null ? (
-              <span className="font-semibold tabular">≈ {inr(rec.estimated_total)} total</span>
+              <span className="font-semibold tabular">
+                {rec.provider === "swiggy" ? "" : "≈ "}
+                {inr(rec.estimated_total)} total
+              </span>
             ) : (
               <span>total verified in cart</span>
             )}

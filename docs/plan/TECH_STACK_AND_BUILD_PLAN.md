@@ -265,10 +265,10 @@ messmode-swiggy/
 
 | Env | Web | API | DB/Auth | Provider |
 |---|---|---|---|---|
-| Local | `localhost:5173` | `localhost:8000` | Supabase dev project | `mock` by default; real MCP if linked |
-| Demo/Prod | `messmode.vercel.app` | `messmode-api.onrender.com` | Supabase prod project | `swiggy` for linked users, `mock` fallback |
+| Local | `localhost:5173` | `localhost:8000` | Supabase dev project | `auto`: live MCP for linked users, mock for unlinked |
+| Demo/Prod | `messmode.vercel.app` | `messmode-api.onrender.com` | Supabase prod project | `auto`/`swiggy`: live MCP for linked users, mock for unlinked; `mock` forces demo |
 
-Config is environment-driven: `FOOD_PROVIDER=mock|swiggy`, `VITE_DEMO_MODE=1|0`. No code forks.
+Config is environment-driven: `FOOD_PROVIDER=auto|mock|swiggy`, `VITE_DEMO_MODE=1|0`. No code forks.
 
 ---
 
@@ -590,21 +590,23 @@ Acceptance: the confirm sheet always shows item, total, address, payment method 
 5. Backend validates state, exchanges code at `/auth/token`, encrypts tokens with Fernet, upserts `swiggy_links`, redirects to the PWA.
 6. Any MCP 401 → refresh with the rotating refresh token; if refresh fails, mark `status='expired'` and prompt re-link.
 
-**Demo safety:** if OAuth is unavailable or the token expires during recording, `FOOD_PROVIDER=mock` returns identical DTOs and the UI labels the source as `demo menu`. The rest of the journey is unchanged.
+**Demo safety:** if OAuth is unavailable or the token expires during recording, `FOOD_PROVIDER=mock` returns identical DTOs and the UI labels the source as `demo menu`. The rest of the journey is unchanged. In `auto`/`swiggy` mode, linked users stay on live Swiggy even when it fails: Tonight shows an honest empty state with the error note instead of mock meals.
 
 ### 7.3 Tool mapping
 
 | Mess Mode need | MCP tool(s) | Notes |
 |---|---|---|
-| Resolve hostel address | `get_addresses` | Prefer `Home` / default; never store raw coordinates |
-| Find candidate meals | `search_menu` (primary), `search_restaurants` (fallback) | Query "veg thali", "fried rice", "paneer roll", "curd rice" |
-| Confirm item, price, stock | `get_restaurant_menu` | Paginated categories; pick `inStock` |
-| Build the cart | `update_food_cart` | One restaurant per cart; changing restaurant flushes |
-| Read totals / fees / ETA | `get_food_cart` | Show before confirmation |
+| Resolve hostel address | `get_addresses` | Prefer `resolution.defaultAddressId` / `Home`; never store raw coordinates |
+| Find candidate meals | `search_restaurants` + `search_menu` | Join on restaurant id; `search_restaurants` supplies open status/ETA/rating, `search_menu` supplies `menu_item_id` |
+| Confirm item, price, stock | `update_food_cart` quote + `get_restaurant_menu` fallback | Quote each candidate via a real cart and read `pricing.to_pay`; drop closed/out-of-stock items |
+| Build the cart | `update_food_cart` | `cartItems: [{menu_item_id, quantity, variants?}]`; one restaurant per cart; changing restaurant flushes |
+| Read totals / fees / ETA | `get_food_cart` | Show `item_total`, `delivery_charge`, `taxes_and_charges`, `to_pay` before confirmation |
+| Clear quote cart | `flush_food_cart` | Used after quoting candidates so the user's cart stays empty |
+| Payment options | `get_payment_options` | Confirm COD availability and use its method id |
 | Optional discount | `fetch_food_coupons` + `apply_food_coupon` | COD-valid only; stretch |
-| Place order | `place_food_order` | `paymentMethod: "Cash"` for demo |
+| Place order | `place_food_order` | Only `addressId`, `paymentMethod`, optional `noteToRestaurant`; never invent cart/restaurant args |
 | Track | `track_food_order` | Poll no faster than 10 s |
-| Idempotency check | `get_food_orders` | Before retrying a 5xx |
+| Idempotency check | `get_food_orders` | `{addressId, activeOnly: true}`; match restaurant + cart total before retrying a 5xx |
 | Error reporting | `report_error` | Admin-only, optional |
 
 ### 7.4 Provider interface
@@ -620,7 +622,7 @@ class FoodProvider(Protocol):
 
 - `SwiggyFoodProvider` implements this with MCP + token refresh + `mcp_calls` logging.
 - `MockFoodProvider` implements it from `backend/app/providers/food/mock_catalog.json`.
-- Selection: per user — linked + `FOOD_PROVIDER=swiggy` → Swiggy; otherwise mock.
+- Selection: per user — `auto`/`swiggy`: linked → live Swiggy, unlinked → mock; `mock` forces the seeded catalog. Linked users never fall back to mock on provider failure.
 - Tests run against the mock; one manual smoke test runs against staging.
 
 ### 7.5 Failure matrix
@@ -1132,7 +1134,7 @@ CLERK_ISSUER_URL=https://<instance>.clerk.accounts.dev
 CLERK_JWKS_URL=                # optional; defaults to issuer/.well-known/jwks.json
 CLERK_SECRET_KEY=              # server-only; never expose to Vite
 SUPABASE_STORAGE_BUCKET=menus
-FOOD_PROVIDER=mock            # mock | swiggy
+FOOD_PROVIDER=auto            # auto | mock | swiggy
 SWIGGY_MCP_URL=https://mcp.swiggy.com/food
 SWIGGY_OAUTH_BASE=https://mcp.swiggy.com
 SWIGGY_CLIENT_ID=             # from DCR, cached

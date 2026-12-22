@@ -245,8 +245,9 @@ class _FlakySwiggy:
     async def build_cart(self, user, candidate):
         raise AssertionError("build_cart must not be called while confirm is in flight")
 
-    async def recover_order(self, user, reference):
+    async def recover_order(self, user, reference, cart=None):
         self.recover_calls += 1
+        assert cart is not None
         if not self.recover:
             return None
         return PlacedOrder(

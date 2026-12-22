@@ -4,6 +4,9 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Protocol
 
+# Swiggy Builders Club v1 hard cap for a single cart.
+CART_CAP_RUPEES = 1000
+
 
 @dataclass
 class MealCandidate:
@@ -91,6 +94,7 @@ class MealQuery:
     meal_slot: str = "dinner"
     max_price: int = 120
     diet: str = "any"
+    window_minutes: int = 120
 
 
 class FoodProvider(Protocol):

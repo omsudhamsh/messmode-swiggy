@@ -3,32 +3,47 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.providers.food.base import Cart, CartLine, MealCandidate, MealQuery, PlacedOrder
+from app.providers.food.base import CART_CAP_RUPEES, Cart, CartLine, MealCandidate, MealQuery, PlacedOrder
 from app.services.swiggy_oauth import get_valid_access_token
 
 logger = logging.getLogger(__name__)
 
-MCP_TIMEOUT_SECONDS = 8.0
+MCP_TIMEOUT_SECONDS = 12.0
+MAX_SEARCH_QUERIES = 2
+MAX_QUOTE_CANDIDATES = 8
+MAX_SCOPED_MENUS = 3
+ETA_BUFFER_MINUTES = 10
+
 _QUERY_BY_DIET = {
-    "veg": ["veg thali", "veg meals"],
-    "nonveg": ["chicken biryani", "rolls"],
-    "any": ["veg thali", "biryani", "rolls", "curd rice"],
+    "veg": ["veg thali", "veg biryani"],
+    "nonveg": ["chicken biryani", "chicken roll"],
+    "any": ["veg thali", "biryani"],
 }
+
+
+@dataclass
+class ToolOutput:
+    """One tool result from a batch. `error` is set only for tolerant batches."""
+
+    name: str
+    data: Any = None
+    error: str | None = None
 
 
 class SwiggyFoodProvider:
     """Swiggy Food MCP adapter (Streamable HTTP, OAuth 2.1 bearer tokens).
 
-    The tool argument/response shapes below follow Swiggy's documented tool names and are parsed
-    defensively because the live schema is only visible with Builders Club access. Verify against
-    staging with `scripts/mcp_smoke.py` before the real-order demo; the mock provider stays the
-    default so a schema shift never blocks the student journey.
+    Every call below uses a documented Swiggy Food MCP tool and only documented arguments.
+    Search results are joined to restaurant availability/ETA data, and every recommendation is
+    priced by building a real one-item cart and reading `pricing.to_pay`. No price is invented.
     """
 
     name = "swiggy"
@@ -91,16 +106,55 @@ class SwiggyFoodProvider:
         return {}
 
     @staticmethod
+    def _error_message(payload: Any) -> str:
+        if isinstance(payload, dict):
+            error = payload.get("error")
+            if isinstance(error, dict) and error.get("message"):
+                return str(error["message"])
+            if isinstance(error, str) and error.strip():
+                return error.strip()
+            if payload.get("message"):
+                return str(payload["message"])
+            if payload.get("text"):
+                return str(payload["text"])[:300]
+        return "Swiggy returned an error."
+
+    @classmethod
+    def _unwrap(cls, payload: Any) -> Any:
+        """Return the tool payload from Swiggy's {success, data, message} envelope."""
+        if not isinstance(payload, dict):
+            return payload
+        if payload.get("success") is False:
+            raise RuntimeError(cls._error_message(payload))
+        if "success" in payload and "data" in payload:
+            return payload.get("data") if payload.get("data") is not None else {}
+        if set(payload.keys()) == {"result"}:
+            return payload["result"]
+        return payload
+
+    @staticmethod
     def _looks_like_auth_error(text: str) -> bool:
         lowered = text.lower()
-        return any(token in lowered for token in ("401", "unauthorized", "-32001", "token expired", "invalid token"))
+        return any(
+            token in lowered
+            for token in (
+                "401",
+                "unauthorized",
+                "authentication required",
+                "-32001",
+                "token expired",
+                "invalid token",
+            )
+        )
 
-    async def _run_batch(self, token: str, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    async def _run_batch(
+        self, token: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool
+    ) -> list[ToolOutput]:
         ClientSession, create_http, streamable = self._sdk()
-        outputs: list[Any] = []
+        outputs: list[ToolOutput] = []
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
 
-        async def _work() -> list[Any]:
+        async def _work() -> list[ToolOutput]:
             http_client = create_http(headers=headers, timeout=None)
             async with (
                 http_client,
@@ -109,12 +163,30 @@ class SwiggyFoodProvider:
             ):
                 await session.initialize()
                 for name, args in calls:
-                    result = await session.call_tool(name, args)
+                    try:
+                        result = await session.call_tool(name, args)
+                    except Exception as exc:
+                        message = str(exc) or "Swiggy call failed."
+                        if tolerant and not self._looks_like_auth_error(message):
+                            outputs.append(ToolOutput(name, error=message))
+                            continue
+                        raise
                     is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
+                    payload = self._parse_result(result)
                     if is_error:
-                        message = json.dumps(self._parse_result(result), default=str)
+                        message = self._error_message(payload)
+                        if tolerant and not self._looks_like_auth_error(message):
+                            outputs.append(ToolOutput(name, error=message))
+                            continue
                         raise RuntimeError(f"{name}: {message[:300]}")
-                    outputs.append(self._parse_result(result))
+                    try:
+                        data = self._unwrap(payload)
+                    except RuntimeError as exc:
+                        if tolerant and not self._looks_like_auth_error(str(exc)):
+                            outputs.append(ToolOutput(name, error=str(exc)))
+                            continue
+                        raise RuntimeError(f"{name}: {exc}") from exc
+                    outputs.append(ToolOutput(name, data=data))
             return outputs
 
         try:
@@ -123,8 +195,10 @@ class SwiggyFoodProvider:
         except TimeoutError as exc:
             raise AppError("MCP_TIMEOUT", "Swiggy is taking too long — try again.", 504, retryable=True) from exc
 
-    async def _call_tools(self, user_id: str, calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
-        """Execute one or more MCP tools inside a single session, refreshing once on 401."""
+    async def _call_tools(
+        self, user_id: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool = False
+    ) -> list[ToolOutput]:
+        """Execute tools inside one MCP session, refreshing once on 401."""
         request_id = uuid.uuid4().hex[:12]
 
         try:
@@ -143,15 +217,15 @@ class SwiggyFoodProvider:
         for attempt in range(2):
             started = time.perf_counter()
             try:
-                outputs = await self._run_batch(token, calls)
+                outputs = await self._run_batch(token, calls, tolerant=tolerant)
                 elapsed = int((time.perf_counter() - started) * 1000)
-                for name, _ in calls:
+                for output in outputs:
                     await self._log_call(
                         user_id=user_id,
-                        tool=name,
-                        status="ok",
+                        tool=output.name,
+                        status="error" if output.error else "ok",
                         latency_ms=elapsed,
-                        error_code=None,
+                        error_code="MCP_TOOL_ERROR" if output.error else None,
                         request_id=request_id,
                     )
                 return outputs
@@ -209,300 +283,584 @@ class SwiggyFoodProvider:
 
     async def _call_tool(self, user_id: str, name: str, arguments: dict[str, Any]) -> Any:
         outputs = await self._call_tools(user_id, [(name, arguments)])
-        return outputs[0]
+        output = outputs[0]
+        if output.error:
+            raise AppError("MCP_UPSTREAM", output.error[:200], 502, retryable=True)
+        return output.data
 
-    # ------------------------------------------------------------------ response parsing helpers
+    # ------------------------------------------------------------------ scalar helpers
     @staticmethod
-    def _find(obj: Any, keys: list[str]) -> Any:
-        normalized = {k.lower().replace("_", "").replace("-", "") for k in keys}
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                if str(key).lower().replace("_", "").replace("-", "") in normalized and value is not None:
-                    return value
-            for value in obj.values():
-                found = SwiggyFoodProvider._find(value, keys)
-                if found is not None:
-                    return found
-        elif isinstance(obj, list):
-            for value in obj:
-                found = SwiggyFoodProvider._find(value, keys)
-                if found is not None:
-                    return found
-        return None
-
-    @classmethod
-    def _money(cls, obj: Any, keys: list[str]) -> int | None:
-        value = cls._find(obj, keys)
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
+    def _as_float(value: Any) -> float | None:
+        if isinstance(value, bool):
             return None
-        if number > 5000:  # paise values
-            number = number / 100
-        return round(number)
-
-    @classmethod
-    def _int(cls, obj: Any, keys: list[str]) -> int | None:
-        value = cls._find(obj, keys)
         try:
-            return round(float(value))
+            return float(value)
         except (TypeError, ValueError):
             return None
 
     @classmethod
-    def _str(cls, obj: Any, keys: list[str]) -> str | None:
-        value = cls._find(obj, keys)
+    def _rupees(cls, value: Any) -> int | None:
+        number = cls._as_float(value)
+        return round(number) if number is not None else None
+
+    @classmethod
+    def _as_int(cls, value: Any) -> int | None:
+        number = cls._as_float(value)
+        return round(number) if number is not None else None
+
+    @classmethod
+    def _text(cls, value: Any) -> str | None:
         if value is None or isinstance(value, (dict, list)):
             return None
         text = str(value).strip()
         return text or None
 
     @classmethod
-    def _deep_link(cls, obj: Any) -> str | None:
-        for key in ("deepLink", "deep_link", "webUrl", "web_url", "orderUrl", "url"):
-            value = cls._find(obj, [key])
-            if isinstance(value, str) and value.startswith("http"):
-                return value[:500]
+    def _eta_minutes(cls, value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return round(value) if value > 0 else None
+        if isinstance(value, str):
+            match = re.search(r"\d+", value)
+            if match:
+                minutes = int(match.group())
+                return minutes or None
         return None
 
+    @classmethod
+    def _rating(cls, value: Any) -> float:
+        number = cls._as_float(value)
+        return number if number and number > 0 else 0.0
+
+    @staticmethod
+    def _is_true(value: Any) -> bool:
+        return value in (True, 1, "1", "true", "True", "yes")
+
     # ------------------------------------------------------------------ addresses
-    async def addresses(self, user: Any) -> list[dict[str, Any]]:
-        data = await self._call_tool(user.id, "get_addresses", {})
-        raw_list = self._find(data, ["addresses", "addressList", "savedAddresses", "items"])
-        if not isinstance(raw_list, list):
-            raw_list = data if isinstance(data, list) else []
+    @classmethod
+    def _parse_addresses(cls, data: Any) -> list[dict[str, Any]]:
+        root = data if isinstance(data, dict) else {}
         out: list[dict[str, Any]] = []
-        for raw in raw_list:
+        for raw in root.get("addresses") or []:
             if not isinstance(raw, dict):
                 continue
-            address_id = self._str(raw, ["id", "addressId", "address_id"])
+            address_id = cls._text(raw.get("id"))
             if not address_id:
                 continue
-            label = self._str(raw, ["label", "tag", "type", "name"]) or "Saved address"
-            out.append({"id": address_id, "label": label, "raw": raw})
+            line = cls._text(raw.get("addressLine"))
+            label = cls._text(raw.get("addressTag")) or cls._text(raw.get("addressCategory"))
+            out.append(
+                {
+                    "id": address_id,
+                    "label": label or line or "Saved address",
+                    "line": line or label or "Swiggy saved address",
+                    "raw": raw,
+                }
+            )
         return out
 
+    async def addresses(self, user: Any) -> list[dict[str, Any]]:
+        data = await self._call_tool(user.id, "get_addresses", {"page": 1, "pageSize": 10})
+        return self._parse_addresses(data)
+
     async def _default_address(self, user: Any) -> dict[str, Any]:
-        addresses = await self.addresses(user)
+        data = await self._call_tool(user.id, "get_addresses", {"page": 1, "pageSize": 10})
+        addresses = self._parse_addresses(data)
         if not addresses:
             raise AppError("NO_ADDRESS", "Add a delivery address in Swiggy first.", 409)
-        for address in addresses:
-            if address["raw"].get("isDefault") or address["raw"].get("default"):
-                return address
+        resolution = data.get("resolution") if isinstance(data, dict) else None
+        default_id = self._text((resolution or {}).get("defaultAddressId"))
+        if default_id:
+            for address in addresses:
+                if address["id"] == default_id:
+                    return address
         return addresses[0]
 
-    # ------------------------------------------------------------------ search
-    def _candidate_from_raw(
-        self, raw: dict[str, Any], *, restaurant: dict[str, Any] | None, address_id: str
+    # ------------------------------------------------------------------ search parsing
+    @classmethod
+    def _restaurant_meta(cls, data: Any) -> dict[str, dict[str, Any]]:
+        root = data if isinstance(data, dict) else {}
+        meta: dict[str, dict[str, Any]] = {}
+        for raw in root.get("restaurants") or []:
+            if not isinstance(raw, dict):
+                continue
+            restaurant_id = cls._text(raw.get("id"))
+            if not restaurant_id:
+                continue
+            status = (cls._text(raw.get("availabilityStatus")) or "OPEN").upper()
+            meta[restaurant_id] = {
+                "id": restaurant_id,
+                "name": cls._text(raw.get("name")) or "Swiggy restaurant",
+                "rating": cls._rating(raw.get("avgRating")),
+                "eta": cls._eta_minutes(raw.get("deliveryTimeMinutes"))
+                or cls._eta_minutes(raw.get("deliveryTimeRange")),
+                "area": cls._text(raw.get("areaName")),
+                "open": status == "OPEN",
+            }
+        return meta
+
+    @staticmethod
+    def _menu_items(data: Any) -> list[dict[str, Any]]:
+        root = data if isinstance(data, dict) else {}
+        items = root.get("items")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+    @classmethod
+    def _cart_variants(cls, raw: dict[str, Any]) -> dict[str, Any] | None:
+        """Return documented cart customization fields, or None when a default can't be chosen."""
+        if not raw.get("hasVariants"):
+            return {}
+        variations = raw.get("variations")
+        if isinstance(variations, list) and variations:
+            options = [v for v in variations if isinstance(v, dict) and v.get("inStock") not in (0, False)]
+            if not options:
+                return None
+            chosen = next((v for v in options if cls._is_true(v.get("default"))), options[0])
+            variation_id = cls._text(chosen.get("id"))
+            group_id = cls._text(chosen.get("groupId"))
+            if not variation_id or not group_id:
+                return None
+            return {"variants": [{"variation_id": variation_id, "group_id": group_id}]}
+        groups = raw.get("variantsV2")
+        if isinstance(groups, list) and groups:
+            selections: list[dict[str, str]] = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                group_id = cls._text(group.get("groupId"))
+                options = [
+                    v
+                    for v in group.get("variations") or []
+                    if isinstance(v, dict) and v.get("inStock") not in (0, False)
+                ]
+                if not group_id or not options:
+                    return None
+                chosen = next((v for v in options if cls._is_true(v.get("default"))), options[0])
+                variation_id = cls._text(chosen.get("id"))
+                if not variation_id:
+                    return None
+                selections.append({"groupId": group_id, "variationId": variation_id})
+            return {"variantsV2": selections} if selections else None
+        return None
+
+    @classmethod
+    def _candidate_from_menu_item(
+        cls,
+        raw: dict[str, Any],
+        meta: dict[str, dict[str, Any]],
+        address: dict[str, Any],
+        *,
+        source: str,
     ) -> MealCandidate | None:
-        hint = restaurant or {}
-        restaurant_id = self._str(raw, ["restaurantId", "restaurant_id", "resId"]) or self._str(
-            hint, ["restaurantId", "restaurant_id", "id", "resId"]
-        )
-        restaurant_name = self._str(raw, ["restaurantName", "restaurant_name", "resName"]) or self._str(
-            hint, ["name", "restaurantName", "restaurant_name"]
-        )
-        item_id = self._str(raw, ["itemId", "item_id", "dishId", "menuItemId", "id"])
-        item_name = self._str(raw, ["name", "itemName", "item_name", "title", "dishName"])
-        price = self._money(raw, ["price", "finalPrice", "discountedPrice", "sellingPrice", "offerPrice", "amount"])
-        if not restaurant_id or not item_id or not item_name:
+        item_id = cls._text(raw.get("menu_item_id"))
+        restaurant_id = cls._text(raw.get("restaurant_id"))
+        item_name = cls._text(raw.get("name"))
+        price = cls._rupees(raw.get("price"))
+        if not item_id or not restaurant_id or not item_name or price is None or price <= 0:
             return None
-        if price is None or price <= 0:
+        if raw.get("inStock") in (0, False):
             return None
-        eta = self._int(
-            raw, ["eta", "etaMinutes", "deliveryTime", "deliveryTimeMinutes", "deliveryTimeMin"]
-        ) or self._int(
-            hint, ["eta", "etaMinutes", "deliveryTime", "deliveryTimeMinutes", "avgDeliveryTime"]
-        )
+        restaurant = meta.get(restaurant_id)
+        if restaurant is None or not restaurant["open"]:
+            return None
+        eta = restaurant["eta"]
         if eta is None or eta <= 0:
             return None
-        rating = self._find(raw, ["rating", "avgRating", "averageRating"]) or self._find(
-            hint, ["rating", "avgRating", "averageRating"]
-        )
-        estimated_to_pay = self._money(
-            raw, ["toPay", "totalToPay", "payableAmount", "grandTotal", "totalWithFees"]
-        )
-        try:
-            rating_value = float(rating)
-        except (TypeError, ValueError):
-            rating_value = 0.0
-        veg = self._find(raw, ["isVeg", "veg", "pureVeg"])
-        diet = "veg" if veg in (True, 1, "1", "true", "veg") else "unknown"
+        variants = cls._cart_variants(raw)
+        if raw.get("hasVariants") and variants is None:
+            return None
+        is_veg = cls._is_true(raw.get("isVeg"))
         return MealCandidate(
-            provider=self.name,
-            restaurant_id=str(restaurant_id),
-            restaurant_name=str(restaurant_name or "Swiggy restaurant"),
-            item_id=str(item_id),
-            item_name=str(item_name),
-            price=int(price),
-            eta_min=int(eta),
-            rating=rating_value,
-            estimated_to_pay=estimated_to_pay,
-            diet=diet,
-            deep_link=self._deep_link(raw),
-            raw={"address_id": address_id, "source": "swiggy_mcp"},
+            provider=cls.name,
+            restaurant_id=restaurant_id,
+            restaurant_name=cls._text(raw.get("restaurant_name")) or restaurant["name"],
+            item_id=item_id,
+            item_name=item_name,
+            price=price,
+            eta_min=eta,
+            rating=cls._rating(raw.get("rating")) or restaurant["rating"],
+            estimated_to_pay=None,
+            diet="veg" if is_veg else "nonveg",
+            deep_link=None,
+            raw={
+                "address_id": address["id"],
+                "address_label": address["line"],
+                "cart_variants": variants or {},
+                "source": source,
+            },
         )
+
+    async def _meta_from_menus(
+        self, user: Any, address_id: str, raw_items: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Fallback restaurant metadata when search_restaurants returned nothing usable."""
+        ids: list[str] = []
+        for raw in raw_items:
+            restaurant_id = self._text(raw.get("restaurant_id"))
+            if restaurant_id and restaurant_id not in ids:
+                ids.append(restaurant_id)
+        if not ids:
+            return {}
+        calls = [
+            ("get_restaurant_menu", {"restaurantId": restaurant_id, "addressId": address_id})
+            for restaurant_id in ids[:MAX_SCOPED_MENUS]
+        ]
+        outputs = await self._call_tools(user.id, calls, tolerant=True)
+        meta: dict[str, dict[str, Any]] = {}
+        for restaurant_id, output in zip(ids[:MAX_SCOPED_MENUS], outputs, strict=False):
+            if output.error or not isinstance(output.data, dict):
+                continue
+            restaurant = output.data.get("restaurant") or {}
+            meta[restaurant_id] = {
+                "id": restaurant_id,
+                "name": self._text(restaurant.get("name")) or "Swiggy restaurant",
+                "rating": self._rating(restaurant.get("avgRating")),
+                "eta": self._eta_minutes(restaurant.get("deliveryTime")),
+                "area": self._text(restaurant.get("areaName")),
+                "open": bool(restaurant.get("isOpen", True)),
+            }
+        return meta
+
+    @staticmethod
+    def _cart_payload(data: Any) -> dict[str, Any]:
+        """Unwrap the extra `data` layer used by cart tools."""
+        if not isinstance(data, dict):
+            return {}
+        inner = data.get("data")
+        return inner if isinstance(inner, dict) else data
+
+    @staticmethod
+    def _cart_item(candidate: MealCandidate) -> dict[str, Any]:
+        item: dict[str, Any] = {"menu_item_id": candidate.item_id, "quantity": 1}
+        variants = candidate.raw.get("cart_variants") or {}
+        item.update(variants)
+        return item
+
+    async def _quote_candidates(
+        self, user: Any, address_id: str, candidates: list[MealCandidate], max_price: int
+    ) -> list[MealCandidate]:
+        """Build a real one-item cart per candidate and keep only verified in-budget totals."""
+        existing = await self._call_tool(user.id, "get_food_cart", {"addressId": address_id})
+        existing_payload = self._cart_payload(existing)
+        existing_items = existing_payload.get("items")
+        if isinstance(existing_items, list) and existing_items:
+            allowed = {candidate.item_id for candidate in candidates}
+            existing_ids = {
+                self._text(item.get("menu_item_id"))
+                for item in existing_items
+                if isinstance(item, dict)
+            }
+            if not existing_ids or not existing_ids.issubset(allowed):
+                raise AppError(
+                    "SWIGGY_CART_BUSY",
+                    "Your Swiggy cart already has items. Clear it in the Swiggy app, then refresh tonight's picks.",
+                    409,
+                )
+
+        calls = [
+            (
+                "update_food_cart",
+                {
+                    "restaurantId": candidate.restaurant_id,
+                    "cartItems": [self._cart_item(candidate)],
+                    "addressId": address_id,
+                    "restaurantName": candidate.restaurant_name,
+                    "cutleryOptIn": False,
+                },
+            )
+            for candidate in candidates
+        ]
+        outputs = await self._call_tools(user.id, calls, tolerant=True)
+
+        quoted: list[MealCandidate] = []
+        priced = 0
+        failures = 0
+        for candidate, output in zip(candidates, outputs, strict=False):
+            if output.error:
+                failures += 1
+                continue
+            payload = self._cart_payload(output.data)
+            pricing = payload.get("pricing")
+            if not isinstance(pricing, dict):
+                failures += 1
+                continue
+            to_pay = self._rupees(pricing.get("to_pay"))
+            if to_pay is None:
+                failures += 1
+                continue
+            priced += 1
+            if to_pay > max_price:
+                continue
+            candidate.price = self._rupees(pricing.get("item_total")) or candidate.price
+            candidate.estimated_to_pay = to_pay
+            candidate.raw["quoted_to_pay"] = to_pay
+            candidate.raw["cart_id"] = self._text(payload.get("cart_id"))
+            quoted.append(candidate)
+
+        if not quoted and priced == 0 and failures:
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy didn't return cart totals for these meals. Try again.",
+                502,
+                retryable=True,
+            )
+
+        # Leave the connected account with an empty cart: quotes must not look like a user cart.
+        try:
+            await self._call_tool(user.id, "flush_food_cart", {})
+        except AppError:
+            logger.info("Could not flush the quoted Swiggy cart; the next quote may be skipped.")
+        return quoted
 
     async def search_meals(self, user: Any, query: MealQuery) -> list[MealCandidate]:
         address = await self._default_address(user)
         address_id = address["id"]
-        queries = _QUERY_BY_DIET.get(query.diet, _QUERY_BY_DIET["any"])
-        search_queries = queries[:2]
+        diet = query.diet.lower()
+        queries = _QUERY_BY_DIET.get(diet, _QUERY_BY_DIET["any"])[:MAX_SEARCH_QUERIES]
 
         calls: list[tuple[str, dict[str, Any]]] = [
-            ("search_menu", {"addressId": address_id, "query": q, "queryType": "DISH"}) for q in search_queries
+            ("search_restaurants", {"query": term, "addressId": address_id}) for term in queries
         ]
-        results = await self._call_tools(user.id, calls)
+        for term in queries:
+            args: dict[str, Any] = {"query": term, "addressId": address_id}
+            if diet == "veg":
+                args["vegFilter"] = 1
+            calls.append(("search_menu", args))
+        outputs = await self._call_tools(user.id, calls, tolerant=True)
+
+        meta: dict[str, dict[str, Any]] = {}
+        raw_items: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for output in outputs:
+            if output.error:
+                errors.append(output.error)
+                continue
+            if output.name == "search_restaurants":
+                meta.update(self._restaurant_meta(output.data))
+            elif output.name == "search_menu":
+                raw_items.extend(self._menu_items(output.data))
+
+        if not meta and raw_items:
+            meta = await self._meta_from_menus(user, address_id, raw_items)
 
         candidates: list[MealCandidate] = []
-        restaurant_ids: list[str] = []
-        for data in results:
-            restaurants = self._find(data, ["restaurants", "restaurantList", "resList"])
-            if isinstance(restaurants, list):
-                for rest in restaurants:
-                    if not isinstance(rest, dict):
-                        continue
-                    items = self._find(rest, ["items", "dishes", "menuItems", "bestDishes"])
-                    if isinstance(items, list):
-                        for item in items:
-                            if isinstance(item, dict):
-                                cand = self._candidate_from_raw(item, restaurant=rest, address_id=address_id)
-                                if cand:
-                                    candidates.append(cand)
-                    rid = self._str(rest, ["restaurantId", "restaurant_id", "id", "resId"])
-                    if rid and rid not in restaurant_ids:
-                        restaurant_ids.append(rid)
-            flat_items = self._find(data, ["items", "dishes", "menuItems"])
-            if isinstance(flat_items, list):
-                for item in flat_items:
-                    if isinstance(item, dict):
-                        cand = self._candidate_from_raw(item, restaurant=None, address_id=address_id)
-                        if cand:
-                            candidates.append(cand)
+        for raw in raw_items:
+            candidate = self._candidate_from_menu_item(raw, meta, address, source="search_menu")
+            if candidate is not None:
+                candidates.append(candidate)
 
-        # Enrich with full menus when search returned restaurants but few priced dishes.
-        if len(candidates) < 3 and restaurant_ids:
-            menu_calls = [
-                ("get_restaurant_menu", {"restaurantId": rid, "addressId": address_id})
-                for rid in restaurant_ids[:4]
-            ]
-            try:
-                menus = await self._call_tools(user.id, menu_calls)
-            except AppError:
-                menus = []
-            for rid, menu in zip(restaurant_ids[:4], menus, strict=False):
-                categories = self._find(menu, ["categories", "menu", "menus", "items"])
-                blocks: list[Any] = categories if isinstance(categories, list) else [menu]
-                for block in blocks:
-                    items = self._find(block, ["items", "dishes", "menuItems"]) if isinstance(block, dict) else None
-                    if not isinstance(items, list) and isinstance(block, list):
-                        items = block
-                    for item in items or []:
-                        if not isinstance(item, dict):
-                            continue
-                        hint = {"restaurantId": rid, "name": self._str(menu, ["restaurantName", "name"])}
-                        cand = self._candidate_from_raw(item, restaurant=hint, address_id=address_id)
-                        if cand:
-                            candidates.append(cand)
+        # Search often returns restaurants without dishes. Ask each open restaurant for a
+        # cart-ready item when the first pass found fewer than three candidates.
+        covered = {candidate.restaurant_id for candidate in candidates}
+        missing = [
+            restaurant_id
+            for restaurant_id, info in meta.items()
+            if info["open"] and restaurant_id not in covered
+        ][:MAX_SCOPED_MENUS]
+        if len(candidates) < 3 and missing and queries:
+            scoped_calls: list[tuple[str, dict[str, Any]]] = []
+            for restaurant_id in missing:
+                args = {
+                    "query": queries[0],
+                    "addressId": address_id,
+                    "restaurantIdOfAddedItem": restaurant_id,
+                }
+                if diet == "veg":
+                    args["vegFilter"] = 1
+                scoped_calls.append(("search_menu", args))
+            scoped = await self._call_tools(user.id, scoped_calls, tolerant=True)
+            for output in scoped:
+                if output.error:
+                    continue
+                for raw in self._menu_items(output.data):
+                    candidate = self._candidate_from_menu_item(
+                        raw, meta, address, source="search_menu_scoped"
+                    )
+                    if candidate is not None:
+                        candidates.append(candidate)
 
-        # Dedupe by (restaurant, item); keep the cheapest listing.
         best: dict[tuple[str, str], MealCandidate] = {}
-        for cand in candidates:
-            key = (cand.restaurant_id, cand.item_id)
-            if key not in best or cand.price < best[key].price:
-                best[key] = cand
-        return list(best.values())
+        for candidate in candidates:
+            key = (candidate.restaurant_id, candidate.item_id)
+            if key not in best or candidate.price < best[key].price:
+                best[key] = candidate
+        pool = list(best.values())
+
+        budget = min(query.max_price, CART_CAP_RUPEES)
+        latest_eta = max(0, query.window_minutes - ETA_BUFFER_MINUTES)
+        pool = [
+            candidate
+            for candidate in pool
+            if candidate.price <= budget and candidate.eta_min <= latest_eta
+        ]
+        # Plain items are cheaper to verify and less likely to fail a variant update.
+        pool.sort(key=lambda candidate: (bool(candidate.raw.get("cart_variants")), candidate.price, candidate.eta_min))
+
+        if not pool:
+            if not any(info["open"] for info in meta.values()) and not candidates:
+                raise AppError(
+                    "NO_OPEN_RESTAURANTS",
+                    "No open Swiggy restaurants deliver to your saved address right now.",
+                    409,
+                )
+            if errors and not candidates:
+                raise AppError(
+                    "MCP_UPSTREAM",
+                    "Swiggy search returned no usable results. Try again.",
+                    502,
+                    retryable=True,
+                )
+            raise AppError(
+                "NO_MEALS_IN_BUDGET",
+                f"No live Swiggy meals fit your ₹{budget} all-in budget right now.",
+                409,
+            )
+
+        quoted = await self._quote_candidates(
+            user, address_id, pool[:MAX_QUOTE_CANDIDATES], budget
+        )
+        if not quoted:
+            raise AppError(
+                "NO_MEALS_IN_BUDGET",
+                f"No live Swiggy meals fit your ₹{budget} all-in budget right now.",
+                409,
+            )
+        return quoted
 
     # ------------------------------------------------------------------ cart / order
     async def build_cart(self, user: Any, candidate: MealCandidate) -> Cart:
-        address_id = str(candidate.raw.get("address_id") or "")
+        address_id = self._text(candidate.raw.get("address_id"))
         if not address_id:
-            address_id = (await self._default_address(user))["id"]
-        restaurant_id = candidate.restaurant_id
+            address = await self._default_address(user)
+            address_id = address["id"]
+            address_label = address["line"]
+        else:
+            address_label = self._text(candidate.raw.get("address_label")) or "Swiggy saved address"
 
-        await self._call_tool(
+        update = await self._call_tool(
             user.id,
             "update_food_cart",
             {
-                "restaurantId": restaurant_id,
+                "restaurantId": candidate.restaurant_id,
+                "cartItems": [self._cart_item(candidate)],
                 "addressId": address_id,
-                "items": [{"itemId": candidate.item_id, "quantity": 1}],
+                "restaurantName": candidate.restaurant_name,
+                "cutleryOptIn": False,
             },
         )
-        data = await self._call_tool(user.id, "get_food_cart", {"restaurantId": restaurant_id, "addressId": address_id})
-        cart_obj = self._find(data, ["cart"]) if isinstance(self._find(data, ["cart"]), dict) else data
-
-        to_pay = self._money(cart_obj, ["toPay", "totalToPay", "payableAmount", "grandTotal", "total"])
-        item_total = self._money(cart_obj, ["itemTotal", "itemsTotal", "subtotal", "itemSubtotal"])
-        delivery_fee = self._money(cart_obj, ["deliveryFee", "deliveryCharge", "deliveryFeeAmount"])
-        taxes = self._money(cart_obj, ["taxes", "tax", "gst", "totalTaxes", "taxAmount"])
-        if to_pay is None and item_total is not None:
-            to_pay = item_total + (delivery_fee or 0) + (taxes or 0)
-        if to_pay is None:
+        data = await self._call_tool(
+            user.id,
+            "get_food_cart",
+            {"addressId": address_id, "restaurantName": candidate.restaurant_name},
+        )
+        payload = self._cart_payload(data)
+        pricing = payload.get("pricing")
+        if not isinstance(pricing, dict):
+            payload = self._cart_payload(update)
+            pricing = payload.get("pricing")
+        if not isinstance(pricing, dict):
             raise AppError("MCP_UPSTREAM", "Swiggy didn't return cart totals. Try again.", 502, retryable=True)
-        if item_total is None:
-            item_total = candidate.price
-        delivery_fee = delivery_fee or 0
-        taxes = taxes or 0
+
+        to_pay = self._rupees(pricing.get("to_pay"))
+        if to_pay is None:
+            raise AppError("MCP_UPSTREAM", "Swiggy didn't return a cart total. Try again.", 502, retryable=True)
+        item_total = self._rupees(pricing.get("item_total")) or candidate.price
+        delivery_fee = self._rupees(pricing.get("delivery_charge")) or 0
+        taxes = self._rupees(pricing.get("taxes_and_charges")) or 0
 
         cart_items: list[CartLine] = []
-        raw_items = self._find(cart_obj, ["items", "cartItems"])
-        if isinstance(raw_items, list):
-            for raw in raw_items:
-                if not isinstance(raw, dict):
-                    continue
-                name = self._str(raw, ["name", "itemName", "title"]) or candidate.item_name
-                qty = self._int(raw, ["quantity", "qty", "count"]) or 1
-                price = self._money(raw, ["price", "finalPrice", "unitPrice", "amount"]) or candidate.price
-                cart_items.append(CartLine(name=name, qty=qty, price=price))
+        for raw in payload.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            name = self._text(raw.get("name")) or candidate.item_name
+            qty = self._as_int(raw.get("quantity")) or 1
+            unit_price = self._rupees(raw.get("final_price"))
+            if unit_price is None:
+                line_total = self._rupees(raw.get("total")) or self._rupees(raw.get("subtotal"))
+                unit_price = round(line_total / qty) if line_total is not None and qty else None
+            cart_items.append(CartLine(name=name, qty=qty, price=unit_price or candidate.price))
         if not cart_items:
             cart_items = [CartLine(name=candidate.item_name, qty=1, price=candidate.price)]
 
-        eta_min = (
-            self._int(cart_obj, ["eta", "etaMinutes", "deliveryTime", "deliveryTimeMinutes", "etaMin"])
-            or candidate.eta_min
-        )
-        restaurant_name = self._str(cart_obj, ["restaurantName", "resName", "name"]) or candidate.restaurant_name
-        address_label = (
-            self._str(cart_obj, ["addressLabel", "address", "deliveryAddress"])
-            or "Swiggy saved address"
-        )
-        cart_id = self._str(cart_obj, ["cartId", "cart_id"])
+        restaurant = payload.get("restaurant") if isinstance(payload.get("restaurant"), dict) else {}
+        restaurant_name = self._text(restaurant.get("name")) or candidate.restaurant_name
+        cart_id = self._text(payload.get("cart_id"))
         return Cart(
             provider=self.name,
-            restaurant_id=restaurant_id,
+            restaurant_id=candidate.restaurant_id,
             restaurant_name=restaurant_name,
             items=cart_items,
             item_total=item_total,
             delivery_fee=delivery_fee,
             taxes=taxes,
             to_pay=to_pay,
-            eta_min=eta_min,
+            eta_min=candidate.eta_min,
             address_label=address_label,
             deep_link=candidate.deep_link,
             raw={
                 "address_id": address_id,
+                "address_label": address_label,
                 "cart_id": cart_id,
                 "item_id": candidate.item_id,
-                "address_label": address_label,
+                "restaurant_id": candidate.restaurant_id,
+                "cart_variants": candidate.raw.get("cart_variants") or {},
+                "quoted_to_pay": candidate.estimated_to_pay,
+                "available_payment_methods": data.get("availablePaymentMethods")
+                if isinstance(data, dict)
+                else None,
             },
+        )
+
+    async def _cod_method(self, user: Any, address_id: str) -> str:
+        data = await self._call_tool(user.id, "get_payment_options", {"addressId": address_id})
+        if isinstance(data, dict):
+            cod = data.get("cod")
+            if isinstance(cod, dict) and cod.get("available") and self._text(cod.get("id")):
+                return str(cod["id"])
+            for method in data.get("allMethods") or []:
+                if not isinstance(method, dict):
+                    continue
+                label = " ".join(
+                    str(method.get(key) or "") for key in ("id", "displayName", "groupName")
+                ).lower()
+                if ("cash" in label or "cod" in label) and self._text(method.get("id")):
+                    return str(method["id"])
+        raise AppError(
+            "PAYMENT_UNAVAILABLE",
+            "Cash on Delivery isn't available for this Swiggy cart. Try again later.",
+            409,
         )
 
     async def place_order(
         self, user: Any, cart: Cart, payment_method: str, reference: str
     ) -> PlacedOrder:
-        address_id = str(cart.raw.get("address_id") or "")
-        arguments: dict[str, Any] = {
-            "restaurantId": cart.restaurant_id,
-            "addressId": address_id,
-            "paymentMethod": "Cash",  # COD is the only method offered in v1
-            "items": [{"itemId": cart.raw.get("item_id") or i.name, "quantity": i.qty} for i in cart.items],
-            "reference": reference,
-        }
-        if cart.raw.get("cart_id"):
-            arguments["cartId"] = cart.raw["cart_id"]
-        data = await self._call_tool(user.id, "place_food_order", arguments)
-        order_id = self._str(data, ["orderId", "order_id", "id"])
+        address_id = self._text(cart.raw.get("address_id"))
+        if not address_id:
+            address_id = (await self._default_address(user))["id"]
+        method = await self._cod_method(user, address_id)
+        data = await self._call_tool(
+            user.id,
+            "place_food_order",
+            {"addressId": address_id, "paymentMethod": method},
+        )
+        if not isinstance(data, dict):
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy didn't confirm an order id. Check Activity before retrying.",
+                502,
+                retryable=True,
+            )
+        order_id = self._text(data.get("orderId"))
+        status = self._text(data.get("status")) or "placed"
+        normalized = (self._text(data.get("normalizedStatus")) or "").lower()
+        if normalized == "pending" or status.upper() == "PENDING_PAYMENT":
+            raise AppError(
+                "PAYMENT_PENDING",
+                "Swiggy is waiting for payment. Complete it in the Swiggy app, then check Activity.",
+                409,
+                retryable=True,
+            )
         if not order_id:
             raise AppError(
                 "MCP_UPSTREAM",
@@ -510,35 +868,55 @@ class SwiggyFoodProvider:
                 502,
                 retryable=True,
             )
-        status = (self._str(data, ["status", "orderStatus"]) or "placed").lower()
         return PlacedOrder(
             provider=self.name,
             provider_order_id=order_id,
-            status=status,
-            raw={"response": data, "reference": reference},
+            status=(normalized or status).lower(),
+            raw={
+                "response": data,
+                "reference": reference,
+                "payment_method": method,
+                "total_amount": self._rupees(data.get("totalAmount")),
+                "estimated_delivery": self._text(data.get("estimatedDelivery")),
+            },
         )
 
-    async def recover_order(self, user: Any, reference: str) -> PlacedOrder | None:
-        """After an ambiguous 5xx/timeout, check get_food_orders before allowing another placement."""
+    async def recover_order(
+        self, user: Any, reference: str, cart: Cart | None = None
+    ) -> PlacedOrder | None:
+        """After an ambiguous timeout, look for the order instead of placing it again."""
         try:
-            data = await self._call_tool(user.id, "get_food_orders", {})
+            address = await self._default_address(user)
+            data = await self._call_tool(
+                user.id,
+                "get_food_orders",
+                {"addressId": address["id"], "activeOnly": True, "orderCount": 15},
+            )
         except AppError:
             return None
-        raw_orders = self._find(data, ["orders", "orderList", "items"])
-        if not isinstance(raw_orders, list):
-            raw_orders = data if isinstance(data, list) else []
-        for raw in raw_orders[:10]:
+        root = data if isinstance(data, dict) else {}
+        orders = root.get("orders")
+        if not isinstance(orders, list):
+            return None
+        for raw in orders:
             if not isinstance(raw, dict):
                 continue
-            order_id = self._str(raw, ["orderId", "order_id", "id"])
-            ref_value = self._str(raw, ["reference", "clientReference", "merchantReference"])
-            if order_id and ref_value == reference:
-                return PlacedOrder(
-                    provider=self.name,
-                    provider_order_id=order_id,
-                    status=(self._str(raw, ["status", "orderStatus"]) or "placed").lower(),
-                    raw={"recovered": True, "order": raw},
-                )
+            if cart is not None:
+                restaurant_id = self._text(raw.get("restaurantId"))
+                if restaurant_id and cart.restaurant_id and restaurant_id != cart.restaurant_id:
+                    continue
+                total = self._rupees(raw.get("orderTotal"))
+                if total is None or abs(total - cart.to_pay) > 2:
+                    continue
+            order_id = self._text(raw.get("orderId"))
+            if not order_id:
+                continue
+            return PlacedOrder(
+                provider=self.name,
+                provider_order_id=order_id,
+                status=(self._text(raw.get("orderStatus")) or "placed").lower(),
+                raw={"recovered": True, "order": raw, "reference": reference},
+            )
         return None
 
     async def order_status(self, user: Any, provider_order_id: str) -> dict[str, Any] | None:
@@ -546,6 +924,25 @@ class SwiggyFoodProvider:
             data = await self._call_tool(user.id, "track_food_order", {"orderId": provider_order_id})
         except AppError:
             return None
-        status = self._str(data, ["status", "orderStatus", "state"]) or "preparing"
-        eta_text = self._str(data, ["etaText", "etaString", "deliveryTimeText", "eta", "deliveryTime"])
-        return {"order_id": provider_order_id, "status": status.lower(), "eta_text": eta_text}
+        root = data if isinstance(data, dict) else {}
+        orders = root.get("orders")
+        if isinstance(orders, list):
+            match = next(
+                (
+                    order
+                    for order in orders
+                    if isinstance(order, dict) and self._text(order.get("orderId")) == provider_order_id
+                ),
+                orders[0] if orders and isinstance(orders[0], dict) else None,
+            )
+            if isinstance(match, dict):
+                return {
+                    "order_id": provider_order_id,
+                    "status": (self._text(match.get("orderStatus")) or "preparing").lower(),
+                    "eta_text": self._text(match.get("etaText")),
+                }
+        return {
+            "order_id": provider_order_id,
+            "status": (self._text(root.get("orderStatus")) or "preparing").lower(),
+            "eta_text": self._text(root.get("etaText")),
+        }

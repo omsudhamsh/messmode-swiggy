@@ -21,25 +21,31 @@ For the CMR Kandlakoya demo, dinner is configured for 7:00 PM IST and the nudge 
 
 ## Swiggy Food MCP
 
-The optional live provider uses these MCP tools:
+The optional live provider uses these documented Swiggy Food MCP tools:
 
 - `get_addresses`
+- `search_restaurants`
 - `search_menu`
-- `get_restaurant_menu` (when search results need menu details)
+- `get_restaurant_menu` (when search results need restaurant metadata)
 - `update_food_cart`
 - `get_food_cart`
+- `flush_food_cart` (clears the temporary cart built to quote a meal)
+- `get_payment_options`
 - `place_food_order` (only after the student confirms the order)
 - `get_food_orders` (recovery after an ambiguous placement result)
 - `track_food_order`
+
+Every live recommendation is priced by building a real one-item cart and reading `pricing.to_pay`, so the all-in budget check includes item price, delivery, taxes, and fees. Linked users never see mock meals or fallback prices: if live Swiggy data is unavailable or nothing fits the all-in cap, Tonight shows an honest empty state with the reason.
 
 COD is the only payment method offered by this prototype. Order placement is not idempotent, so ambiguous provider errors are checked for an existing order rather than blindly placing a second one.
 
 ## Provider modes
 
-- **Mock (default):** Uses a deterministic seeded catalog and does not call Swiggy. This is suitable for local development and demos without Swiggy access.
-- **Swiggy:** Uses the Swiggy Food MCP server for users with an active Swiggy OAuth link. Unlinked users continue to use the mock provider.
+- **Auto (default):** Users with an active Swiggy OAuth link get the live Swiggy Food MCP provider; unlinked users get the deterministic seeded catalog.
+- **Swiggy:** Same selection as `auto` — live Swiggy for linked users, seeded catalog for unlinked users.
+- **Mock:** Forces the seeded catalog for everyone, suitable for local development and demos without Swiggy access.
 
-Set `FOOD_PROVIDER=mock` or `FOOD_PROVIDER=swiggy` in the backend environment. The mock provider is generated demo data, not a replay of recorded live MCP responses.
+Set `FOOD_PROVIDER=auto`, `FOOD_PROVIDER=mock`, or `FOOD_PROVIDER=swiggy` in the backend environment. The mock provider is generated demo data, not a replay of recorded live MCP responses.
 
 ## Tech stack
 
@@ -74,7 +80,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-The backend uses local SQLite, development authentication, and the mock food provider by default. API docs are available at [http://localhost:8000/docs](http://localhost:8000/docs). Run `alembic upgrade head` again after pulling schema changes; `auto_create_tables` only creates missing tables and does not alter existing ones.
+The backend uses local SQLite, development authentication, and `FOOD_PROVIDER=auto` by default (live Swiggy for linked users, seeded mock catalog for unlinked users). API docs are available at [http://localhost:8000/docs](http://localhost:8000/docs). Run `alembic upgrade head` again after pulling schema changes; `auto_create_tables` only creates missing tables and does not alter existing ones.
 
 Demo menus are weekly. On an existing local database, `python -m app.seed --ensure-current-week` adds the published menu for the current week only when it is missing and leaves accounts, Swiggy links, orders, and prior menus untouched. Use `--reset` only when you want to wipe local data.
 
@@ -107,7 +113,7 @@ Set these environment variables on the host (never commit them):
 - **Core:** `APP_ENV=production`, `AUTO_CREATE_TABLES=false`, `DATABASE_URL=postgresql+asyncpg://...`, `API_BASE_URL=https://<api-host>`, `WEB_BASE_URL=https://<web-host>`, `CORS_ORIGINS=https://<web-host>`, `APP_BUILD_SHA=<commit>`, `DEMO_MODE=false`, `DEV_AUTH_ENABLED=false`, `SEED_DEMO_DATA=true` (first boot only).
 - **Auth:** `AUTH_MODE=clerk` (or `dual` while legacy Supabase sessions remain), `CLERK_ISSUER_URL`, `CLERK_JWKS_URL`, `CLERK_SECRET_KEY`; Supabase auth/storage variables if using Supabase.
 - **Secrets:** `TOKEN_ENCRYPTION_KEY` (Fernet key — generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`), `INTERNAL_CRON_SECRET` (long random string — generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`).
-- **Swiggy:** `FOOD_PROVIDER=swiggy` (or `mock`), `SWIGGY_REDIRECT_URI=https://<api-host>/v1/integrations/swiggy/callback`, optional `SWIGGY_CLIENT_ID`. Register the production callback with Swiggy and keep the exact URI in sync.
+- **Swiggy:** `FOOD_PROVIDER=auto` (default) or `swiggy` enables the live MCP provider for linked users; use `mock` only to force the seeded demo catalog. Set `SWIGGY_REDIRECT_URI=https://<api-host>/v1/integrations/swiggy/callback`, optional `SWIGGY_CLIENT_ID`. Register the production callback with Swiggy and keep the exact URI in sync.
 - **Optional:** `STORAGE_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_STORAGE_BUCKET`; `GEMINI_API_KEY`; `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`; `RESEND_API_KEY`, `EMAIL_FROM`.
 
 Production boots fail fast if `AUTH_MODE=dev`, `DEMO_MODE=true`, `TOKEN_ENCRYPTION_KEY` is missing/invalid, `INTERNAL_CRON_SECRET` is still the dev default, or `CORS_ORIGINS` is empty. The GitHub Actions cron workflows call `/internal/jobs/nudge` and `/internal/jobs/warm` with `X-Cron-Secret`.
@@ -132,7 +138,7 @@ SEO is generated at build time: `sitemap.xml` lists the public `/welcome` landin
 1. Confirm `GET https://<api-host>/health` and `/ready` return `status=ok/ready`.
 2. Sign in at `https://<web-host>/auth`, finish onboarding, then connect Swiggy. The callback returns to the same origin and Profile shows **Connected** plus a shortcut to tonight's picks.
 3. Verify `/robots.txt`, `/sitemap.xml`, and `/og-image.png` on the frontend host; check view-source metadata and Lighthouse.
-4. Keep `FOOD_PROVIDER=mock` until live Swiggy MCP access is approved; linked accounts still work, and unlinked accounts continue on the mock catalog.
+4. Keep `FOOD_PROVIDER=auto` (or `swiggy`) for live Swiggy access once MCP access is approved; linked accounts use live Swiggy and never fall back to mock data, while unlinked accounts continue on the mock catalog. Use `FOOD_PROVIDER=mock` only for a mock-only demo.
 
 ## Validation
 

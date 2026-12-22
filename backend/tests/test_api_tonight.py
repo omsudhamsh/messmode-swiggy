@@ -465,7 +465,7 @@ def test_push_subscription_register_update_and_unsubscribe(client) -> None:
     assert missing.status_code == 422 and missing.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
-def test_swiggy_failure_falls_back_to_mock_and_reuses_cached_batch(make_client, monkeypatch) -> None:
+def test_swiggy_failure_shows_honest_empty_state_and_reuses_cached_note(make_client, monkeypatch) -> None:
     c = make_client(food_provider="swiggy")
     headers = auth_headers(c)
 
@@ -495,20 +495,70 @@ def test_swiggy_failure_falls_back_to_mock_and_reuses_cached_batch(make_client, 
 
     thu = thursday()
     body = get_tonight(c, headers, day=thu, hour=18, minute=5)
-    assert body["verdict"] == "skip" and body["provider_mode"] == "mock"
-    assert body["recommendations_note"] == "Swiggy is unavailable right now — showing demo menu."
-    assert len(body["recommendations"]) == 3 and all(r["provider"] == "mock" for r in body["recommendations"])
+    assert body["verdict"] == "skip" and body["provider_mode"] == "swiggy"
+    assert body["recommendations"] == []
+    assert body["recommendations_note"] == "simulated Swiggy timeout"
     assert calls["count"] == 1
-    ids = [r["id"] for r in body["recommendations"]]
 
     cached = get_tonight(c, headers, day=thu, hour=18, minute=6)
-    assert [r["id"] for r in cached["recommendations"]] == ids
-    assert cached["provider_mode"] == "mock"
-    assert cached["recommendations_note"] == "Swiggy is unavailable right now — showing demo menu."
-    assert calls["count"] == 1  # inside cooldown: Swiggy is skipped and the mock batch is reused
+    assert cached["recommendations"] == []
+    assert cached["provider_mode"] == "swiggy"
+    assert cached["recommendations_note"] == "simulated Swiggy timeout"
+    assert calls["count"] == 1  # inside the cached empty batch: Swiggy is not hammered again
 
     async def _nudges(db):
         return (await db.execute(select(Nudge))).scalars().all()
 
     nudges = run_db(c, _nudges)
-    assert len(nudges) == 1 and nudges[0].recs_provider == "mock" and nudges[0].recs_note
+    assert len(nudges) == 1 and nudges[0].recs_provider == "swiggy" and nudges[0].recs_note
+
+
+def test_auto_provider_uses_live_swiggy_for_linked_users(make_client, monkeypatch) -> None:
+    c = make_client(food_provider="auto")
+    headers = auth_headers(c)
+
+    async def _link(db):
+        db.add(
+            SwiggyLink(
+                user_id="u_demo_aarav",
+                access_token_enc="enc-access",
+                refresh_token_enc="enc-refresh",
+                expires_at=utcnow_naive() + timedelta(days=4),
+                scope="mcp:tools",
+                status="active",
+            )
+        )
+
+    run_db(c, _link)
+
+    from app.providers.food.base import MealCandidate, MealQuery
+
+    async def _live(self, user, query: MealQuery):
+        assert isinstance(query, MealQuery)
+        return [
+            MealCandidate(
+                provider="swiggy",
+                restaurant_id="rest_live",
+                restaurant_name="Live Kitchen",
+                item_id="item_live",
+                item_name="Live Veg Thali",
+                price=85,
+                eta_min=20,
+                rating=4.4,
+                estimated_to_pay=99,
+                diet="veg",
+                raw={"address_id": "addr_1"},
+            )
+        ]
+
+    monkeypatch.setattr(SwiggyFoodProvider, "search_meals", _live)
+
+    body = get_tonight(c, headers, day=thursday(), hour=18, minute=5)
+    assert body["provider_mode"] == "swiggy"
+    assert len(body["recommendations"]) == 1
+    rec = body["recommendations"][0]
+    assert rec["provider"] == "swiggy"
+    assert rec["restaurant_name"] == "Live Kitchen"
+    assert rec["item"] == "Live Veg Thali"
+    assert rec["estimated_total"] == 99
+    assert rec["price"] == 85

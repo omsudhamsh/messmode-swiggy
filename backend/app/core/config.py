@@ -71,8 +71,16 @@ class Settings(BaseSettings):
             raise ValueError("CORS_ORIGINS must list your frontend origins when APP_ENV=production.")
         return self
 
-    # Food provider: mock (seeded catalog) or swiggy (MCP, with mock fallback for unlinked users).
-    food_provider: str = "mock"
+    # Food provider: auto (linked users → live Swiggy, others → seeded catalogue), mock, or swiggy.
+    food_provider: str = "auto"
+
+    @field_validator("food_provider")
+    @classmethod
+    def valid_food_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"auto", "mock", "swiggy"}:
+            raise ValueError("FOOD_PROVIDER must be auto, mock, or swiggy.")
+        return normalized
 
     # Swiggy MCP / OAuth 2.1 + PKCE.
     swiggy_mcp_url: str = "https://mcp.swiggy.com/food"

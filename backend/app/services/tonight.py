@@ -27,9 +27,10 @@ from app.services.menus import (
     user_dislike_weights,
     week_dinner_counts,
 )
-from app.services.ranking import RankedMeal, rank_meals
+from app.services.ranking import MIN_WINDOW_MINUTES, RankedMeal, rank_meals
 
 RECS_TTL_MINUTES = 150
+EMPTY_RECS_TTL_MINUTES = 10
 SWIGGY_COOLDOWN_SECONDS = 120
 NUDGE_LEAD_MINUTES = 90
 NUDGE_TITLE = "Tonight's mess has a dish you usually skip."
@@ -139,7 +140,11 @@ async def ensure_recommendations(
     anchor: datetime,
     window_minutes: int,
 ) -> tuple[list[Recommendation], str | None, str]:
-    """Return (recommendations, note, provider_used) for the nudge's current cached batch."""
+    """Return (recommendations, note, provider_used) for the nudge's current cached batch.
+
+    Linked users never fall back to the demo catalogue: if live Swiggy cannot produce verified
+    all-in totals, the response carries an honest empty state and the reason.
+    """
     desired = await desired_provider_name(db, settings, user)
     now_utc = utcnow_naive()
     cooling = _SWIGGY_COOLDOWN.get(user.id, 0.0) > time.monotonic()
@@ -147,9 +152,11 @@ async def ensure_recommendations(
 
     if cache_fresh and nudge.recs_batch:
         stored = nudge.recs_provider or "mock"
-        if stored == desired or (stored == "mock" and desired == "swiggy" and cooling):
+        if stored == desired:
             rows = await _batch_rows(db, nudge.id, nudge.recs_batch)
-            if rows and all(
+            if not rows:
+                return [], nudge.recs_note, stored
+            if all(
                 row.payload
                 and row.payload.get("estimated_total") is not None
                 and int(row.payload["estimated_total"]) <= user.max_price
@@ -159,6 +166,7 @@ async def ensure_recommendations(
 
     provider_used = desired
     note: str | None = None
+    candidates: list[Any] = []
 
     async def _search(provider_name: str) -> list[Any]:
         provider = build_provider(provider_name, settings, db.info.get("session_factory"))
@@ -167,21 +175,24 @@ async def ensure_recommendations(
             meal_slot=nudge.meal_slot,
             max_price=user.max_price,
             diet=user.diet,
+            window_minutes=window_minutes,
         )
         return await provider.search_meals(user, query)
 
-    try:
-        if provider_used == "swiggy" and cooling:
-            raise AppError("MCP_TIMEOUT", "Swiggy cooling down.", 504, retryable=True)
-        candidates = await _search(provider_used)
-    except AppError:
-        if provider_used != "mock":
-            _SWIGGY_COOLDOWN[user.id] = time.monotonic() + SWIGGY_COOLDOWN_SECONDS
-            provider_used = "mock"
-            note = "Swiggy is unavailable right now — showing demo menu."
-            candidates = await _search("mock")
-        else:
-            raise
+    if provider_used == "swiggy" and window_minutes <= MIN_WINDOW_MINUTES:
+        note = None  # rank_meals returns the "too late to order" note without a network call
+    elif provider_used == "swiggy" and cooling:
+        note = "Swiggy is unavailable right now. Try again in a moment."
+    else:
+        try:
+            candidates = await _search(provider_used)
+        except AppError as exc:
+            if provider_used == "mock":
+                raise
+            if exc.code in {"MCP_TIMEOUT", "MCP_UPSTREAM"}:
+                _SWIGGY_COOLDOWN[user.id] = time.monotonic() + SWIGGY_COOLDOWN_SECONDS
+            note = exc.message
+            candidates = []
 
     rank = rank_meals(
         candidates,
@@ -190,11 +201,12 @@ async def ensure_recommendations(
         window_minutes=window_minutes,
         now=anchor,
     )
-    if rank.note:
+    if rank.note and (not note or rank.meals):
         note = rank.note if not note else f"{note} {rank.note}"
 
     batch = uuid.uuid4().hex
-    expires = utcnow_naive() + timedelta(minutes=RECS_TTL_MINUTES)
+    ttl = RECS_TTL_MINUTES if rank.meals else EMPTY_RECS_TTL_MINUTES
+    expires = utcnow_naive() + timedelta(minutes=ttl)
     created: list[Recommendation] = []
     for ranked in rank.meals:
         rec = _rec_from_ranked(nudge.id, ranked, batch, expires)

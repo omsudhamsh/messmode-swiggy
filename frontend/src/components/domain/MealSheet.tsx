@@ -128,8 +128,9 @@ export function MealSheet({ rec, closeAt, maxPrice, onClose }: MealSheetProps) {
           </div>
           <p className="flex items-start gap-2 text-xs leading-relaxed text-muted">
             <ShieldCheck className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            No order has been placed yet. Confirm below only if you want to proceed. This demo uses a
-            mock food provider unless Swiggy is connected and enabled.
+            {cart.provider === "swiggy"
+              ? "No order has been placed yet. Confirm below to place a Cash on Delivery order in your connected Swiggy account."
+              : "No order has been placed yet. Confirm below only if you want to proceed. This demo uses the seeded catalog."}
           </p>
           {overBudget ? (
             <p role="alert" className="flex items-start gap-2 rounded-control bg-danger-soft px-3.5 py-3 text-sm text-danger">
@@ -169,7 +170,7 @@ export function MealSheet({ rec, closeAt, maxPrice, onClose }: MealSheetProps) {
             </p>
           </div>
           <p className="text-xs leading-relaxed text-muted">
-            The estimate includes delivery and taxes. One tap builds a ready cart; the exact cart total
+            The total includes delivery and taxes. One tap builds a ready cart; the exact cart total
             is checked against your all-in budget before you can place the order.
           </p>
           {error ? (

@@ -231,10 +231,14 @@ export default function TonightPage() {
             <SectionLabel>Three ways out</SectionLabel>
             <p className="mb-3 text-xs leading-relaxed text-muted">
               {hasVerifiedTotals
-                ? "Estimated totals include delivery and taxes and fit your saved all-in cap."
+                ? data.provider_mode === "mock"
+                  ? "Estimated totals include delivery and taxes and fit your saved all-in cap."
+                  : "Live Swiggy totals include delivery and taxes and fit your saved all-in cap."
                 : "Cart totals are checked against your saved all-in cap before you can order."}{" "}
               Review the exact total before ordering.
-              {data.provider_mode === "mock" ? " Options are from the demo catalog, not live Swiggy availability." : ""}
+              {data.provider_mode === "mock"
+                ? " Options are from the demo catalog, not live Swiggy availability."
+                : " Prices and availability are live from Swiggy."}
             </p>
             <div className="space-y-3">
               {recommendations.map((rec, index) => (

@@ -20,8 +20,15 @@ async def has_active_swiggy_link(db: AsyncSession, user_id: str) -> bool:
 
 
 async def desired_provider_name(db: AsyncSession, settings: Settings, user: Any) -> str:
-    """Per-user selection: linked student + FOOD_PROVIDER=swiggy → live MCP; everyone else → mock."""
-    if settings.food_provider.lower() == "swiggy" and await has_active_swiggy_link(db, user.id):
+    """Per-user selection.
+
+    `auto` (default) and `swiggy` use the live MCP provider for users with an active Swiggy
+    link; unlinked users stay on the mock catalogue. `mock` is the explicit demo override.
+    """
+    mode = settings.food_provider.strip().lower()
+    if mode == "mock":
+        return "mock"
+    if await has_active_swiggy_link(db, user.id):
         return "swiggy"
     return "mock"
 
