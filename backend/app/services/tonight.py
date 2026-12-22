@@ -29,7 +29,7 @@ from app.services.menus import (
 )
 from app.services.ranking import RankedMeal, rank_meals
 
-RECS_TTL_MINUTES = 150
+RECS_TTL_MINUTES = 0
 SWIGGY_COOLDOWN_SECONDS = 120
 NUDGE_LEAD_MINUTES = 90
 NUDGE_TITLE = "Tonight's mess has a dish you usually skip."

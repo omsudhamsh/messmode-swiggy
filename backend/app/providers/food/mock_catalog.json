@@ -3,7 +3,7 @@
     "rest_sri_sai": {"name": "Sri Sai Tiffins", "rating": 4.2, "diet": "veg", "area": "Campus Gate"},
     "rest_roll_theory": {"name": "Roll Theory", "rating": 4.3, "diet": "veg", "area": "Main Road"},
     "rest_annapurna": {"name": "Annapurna Mini Meals", "rating": 4.6, "diet": "veg", "area": "Campus Gate"},
-    "rest_bowl_co": {"name": "Bowl Co.", "rating": 3.8, "diet": "veg", "area": "Main Road"},
+    "rest_bowl_co": {"name": "Bowl Co.", "rating": 4.7, "diet": "veg", "area": "Main Road"},
     "rest_biryani_junction": {"name": "Biryani Junction", "rating": 4.4, "diet": "both", "area": "Main Road"},
     "rest_campus_grill": {"name": "Campus Grill", "rating": 4.1, "diet": "nonveg", "area": "Campus Gate"}
   },
@@ -23,7 +23,7 @@
       "restaurant_id": "rest_annapurna",
       "name": "Mini Thali + Curd Rice",
       "price": 109,
-      "eta_min": 24,
+      "eta_min": 18,
       "rating": 4.6,
       "diet": "veg",
       "tags": ["thali", "south indian"]
@@ -44,7 +44,7 @@
       "name": "Curd Rice + Lemon Rice Combo",
       "price": 101,
       "eta_min": 36,
-      "rating": 3.8,
+      "rating": 4.7,
       "diet": "veg",
       "tags": ["rice", "combo"]
     },
