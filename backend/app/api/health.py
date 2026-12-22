@@ -12,7 +12,7 @@ router = APIRouter(tags=["health"])
 
 
 def _provider_label(settings: Settings) -> str:
-    return "swiggy" if settings.food_provider.lower() == "swiggy" else "mock"
+    return settings.food_provider.strip().lower()
 
 
 @router.get("/health", response_model=HealthOut)
