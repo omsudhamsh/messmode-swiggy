@@ -17,7 +17,7 @@ class Hostel(Base):
     college_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)
     campus: Mapped[str] = mapped_column(String(120), nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    mess_close_time: Mapped[str] = mapped_column(String(5), nullable=False, default="19:30")
+    mess_close_time: Mapped[str] = mapped_column(String(5), nullable=False, default="22:00")
     timezone: Mapped[str] = mapped_column(String(40), nullable=False, default="Asia/Kolkata")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, nullable=False)
 
