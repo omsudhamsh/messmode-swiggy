@@ -429,7 +429,7 @@ async def load_tonight(
             date=service_date,
             meal_slot="dinner",
             service_status="upcoming",
-            mess_close_at="19:30",
+            mess_close_at="22:00",
             minutes_to_close=0,
             menu_published=False,
             verdict="no_menu",
