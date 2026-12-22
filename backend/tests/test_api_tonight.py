@@ -29,8 +29,8 @@ def test_tonight_skip_creates_draft_nudge_with_cached_mock_picks(client) -> None
 
     body = get_tonight(client, headers, day=thu, hour=18, minute=5)
     assert body["date"] == thu.isoformat() and body["meal_slot"] == "dinner"
-    assert body["service_status"] == "upcoming" and body["minutes_to_close"] == 85
-    assert body["mess_close_at"] == "19:30" and body["menu_published"] is True
+    assert body["service_status"] == "upcoming" and body["minutes_to_close"] == 235
+    assert body["mess_close_at"] == "22:00" and body["menu_published"] is True
     assert body["verdict"] == "skip" and body["provider_mode"] == "mock"
     trigger = body["trigger"]
     assert trigger["type"] == "dislike"
@@ -68,7 +68,7 @@ def test_tonight_skip_creates_draft_nudge_with_cached_mock_picks(client) -> None
 
     again = get_tonight(client, headers, day=thu, hour=18, minute=30)
     assert [r["id"] for r in again["recommendations"]] == first_ids
-    assert again["minutes_to_close"] == 60 and again["nudge_id"] is None
+    assert again["minutes_to_close"] == 210 and again["nudge_id"] is None
 
     nudges, recs_rows, viewed = run_db(client, _state)
     assert len(nudges) == 1 and len(recs_rows) == 3 and viewed == 2
@@ -164,12 +164,12 @@ def test_tonight_no_menu_future_week_and_without_hostel(client) -> None:
     body = get_tonight(client, headers, day=next_week_thu, hour=18, minute=5)
     assert body["verdict"] == "no_menu" and body["menu_published"] is False
     assert body["trigger"] is None and body["recommendations"] == [] and body["nudge_id"] is None
-    assert body["service_status"] == "upcoming" and body["minutes_to_close"] == 85
+    assert body["service_status"] == "upcoming" and body["minutes_to_close"] == 235
 
     newbie = auth_headers(client, "no.hostel@cmrcet.demo")
     body = get_tonight(client, newbie, day=thursday(), hour=12, minute=0)
     assert body["verdict"] == "no_menu" and body["menu_published"] is False
-    assert body["mess_close_at"] == "19:30" and body["minutes_to_close"] == 0
+    assert body["mess_close_at"] == "22:00" and body["minutes_to_close"] == 0
     assert body["recommendations_note"] == "Pick your hostel to see tonight's menu."
     assert body["feedback_prompt"] is False
 
@@ -309,7 +309,7 @@ def test_nudge_job_idempotent_holdout_and_sent_nudge_unlocks_tonight(client) -> 
     assert demo_nudge.status == "sent" and demo_nudge.trigger_type == "dislike"
     assert demo_nudge.title == "Tonight's mess has a dish you usually skip."
     assert demo_nudge.body == (
-        "3 meals for ₹120 or less total can reach you before 7:30. Review the cart before ordering."
+        "3 meals for ₹120 or less total can reach you before 10:00. Review the cart before ordering."
     )
 
     inbox = client.get("/v1/notifications", headers=headers).json()
