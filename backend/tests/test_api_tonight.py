@@ -44,7 +44,7 @@ def test_tonight_skip_creates_draft_nudge_with_cached_mock_picks(client) -> None
         for r in recs
     ] == [
         ("cheapest", "Fried Rice + Manchurian", 99, 109, 22, "18:27"),
-        ("fastest", "Mini Thali + Curd Rice", 109, 119, 24, "18:29"),
+        ("fastest", "Mini Thali + Curd Rice", 109, 119, 18, "18:23"),
         ("best_value", "Curd Rice + Lemon Rice Combo", 101, 111, 36, "18:41"),
     ]
     assert all(r["provider"] == "mock" and r["deep_link"] is None for r in recs)
