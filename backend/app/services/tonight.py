@@ -267,7 +267,8 @@ async def evaluate_evening(
     """
     close_dt = close_datetime_ist(service_date, hostel.mess_close_time)
     anchor = max(now, dinner_nudge_at(service_date, settings.dinner_service_time))
-    window_minutes = max(0, int((close_dt - anchor).total_seconds() // 60))
+    # TEMP(video): treat every dinner window as long enough to rank picks; revert on request.
+    window_minutes = max(90, int((close_dt - anchor).total_seconds() // 60))
     desired = await desired_provider_name(db, settings, user)
     evaluation = EveningEvaluation(
         service_date=service_date,

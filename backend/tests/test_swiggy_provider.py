@@ -177,6 +177,34 @@ def test_search_meals_quotes_real_cart_totals_and_skips_closed_restaurants(tmp_p
     assert all(args["vegFilter"] == 1 for args in menu_calls)
 
 
+def test_search_meals_accepts_live_empty_cart_envelope(tmp_path) -> None:
+    provider = _search_provider(tmp_path)
+    provider.responses["get_food_cart"] = {
+        "statusCode": 0,
+        "statusMessage": "Success",
+        "successful": True,
+        "data": None,
+        "addressId": "a1",
+    }
+
+    results = asyncio.run(provider.search_meals(USER, _query()))
+
+    assert len(results) == 1
+    assert results[0].estimated_to_pay == 107
+    assert ("flush_food_cart", {}) in provider.calls
+
+
+def test_unwrap_rejects_live_unsuccessful_envelope() -> None:
+    with pytest.raises(RuntimeError, match="Cart unavailable"):
+        SwiggyFoodProvider._unwrap(
+            {"statusCode": 400, "statusMessage": "Cart unavailable", "successful": False, "data": None}
+        )
+    assert SwiggyFoodProvider._cart_payload({"data": None}) == {}
+    assert SwiggyFoodProvider._cart_payload(
+        {"statusCode": 0, "successful": True, "data": None}
+    ) == {"items": []}
+
+
 def test_search_meals_enforces_all_in_budget(tmp_path) -> None:
     provider = _search_provider(tmp_path, to_pay=150)
     with pytest.raises(AppError) as exc:
@@ -271,6 +299,54 @@ def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> No
         {"addressId": "a1"},
         {"addressId": "a1", "restaurantName": "Live Kitchen"},
     ]
+
+
+def test_build_cart_accepts_live_empty_cart_envelope(tmp_path) -> None:
+    cart_payload = {
+        "data": {
+            "cart_id": "cart_live",
+            "restaurant": {"id": "r1", "name": "Live Kitchen"},
+            "items": [
+                {"menu_item_id": "m1", "name": "Veg Thali", "quantity": 1, "final_price": 90}
+            ],
+            "pricing": {"item_total": 90, "delivery_charge": 12, "taxes_and_charges": 5, "to_pay": 107},
+        }
+    }
+    reads = 0
+
+    def get_cart(_args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {
+                "statusCode": 0,
+                "statusMessage": "Success",
+                "successful": True,
+                "data": None,
+                "addressId": "a1",
+            }
+        return cart_payload
+
+    provider = FakeSwiggy(
+        make_settings(tmp_path),
+        {"update_food_cart": cart_payload, "get_food_cart": get_cart},
+    )
+    candidate = MealCandidate(
+        provider="swiggy",
+        restaurant_id="r1",
+        restaurant_name="Live Kitchen",
+        item_id="m1",
+        item_name="Veg Thali",
+        price=90,
+        eta_min=25,
+        rating=4.3,
+        estimated_to_pay=107,
+        diet="veg",
+        raw={"address_id": "a1", "address_label": "Hostel Block A", "cart_variants": {}},
+    )
+
+    cart = asyncio.run(provider.build_cart(USER, candidate))
+    assert cart.to_pay == 107
 
 
 def test_build_cart_does_not_invent_fee_breakdown_or_item_price(tmp_path) -> None:

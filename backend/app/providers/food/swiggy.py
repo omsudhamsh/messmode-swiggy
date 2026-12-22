@@ -7,7 +7,10 @@ import math
 import re
 import time
 import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from app.core.config import Settings
@@ -19,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 MCP_TIMEOUT_SECONDS = 12.0
 MAX_SEARCH_QUERIES = 2
-MAX_QUOTE_CANDIDATES = 8
+MAX_QUOTE_CANDIDATES = 4
 MAX_SCOPED_MENUS = 3
 ETA_BUFFER_MINUTES = 10
 
@@ -29,6 +32,9 @@ _QUERY_BY_DIET = {
     "any": ["veg thali", "biryani"],
 }
 
+_RATE_LIMIT_CODES = {-32000}
+_AUTH_CODES = {-32001}
+
 
 @dataclass
 class ToolOutput:
@@ -37,6 +43,37 @@ class ToolOutput:
     name: str
     data: Any = None
     error: str | None = None
+
+
+@dataclass
+class _HttpResult:
+    status_code: int
+    retry_after: int | None = None
+
+
+@dataclass
+class _McpSessionState:
+    user_id: str
+    token: str
+    session: Any
+    available: set[str]
+    responses: list[_HttpResult]
+    stack: AsyncExitStack
+
+
+def _retry_after_seconds(value: str | None) -> int | None:
+    if not value:
+        return None
+    raw = value.strip()
+    if raw.isdigit():
+        return max(0, int(raw))
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, math.ceil((when - datetime.now(timezone.utc)).total_seconds()))
 
 
 class SwiggyFoodProvider:
@@ -52,6 +89,8 @@ class SwiggyFoodProvider:
     def __init__(self, settings: Settings, session_factory: Any):
         self.settings = settings
         self.session_factory = session_factory
+        self._active_session: _McpSessionState | None = None
+        self._scope_depth = 0
 
     # ------------------------------------------------------------------ MCP plumbing
     def _sdk(self) -> tuple[Any, Any, Any]:
@@ -61,6 +100,28 @@ class SwiggyFoodProvider:
         except Exception as exc:  # pragma: no cover - only when mcp is not installed
             raise AppError("MCP_UPSTREAM", "Swiggy MCP support is not installed.", 500) from exc
         return ClientSession, create_mcp_http_client, streamable_http_client
+
+    @staticmethod
+    def _headers(token: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
+
+    @staticmethod
+    def _watch_responses(http_client: Any, responses: list[_HttpResult]) -> None:
+        hooks = getattr(http_client, "event_hooks", None)
+        if not isinstance(hooks, dict):
+            return
+
+        async def _record(response: Any) -> None:
+            headers = getattr(response, "headers", None)
+            retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+            responses.append(
+                _HttpResult(
+                    status_code=int(getattr(response, "status_code", 0) or 0),
+                    retry_after=_retry_after_seconds(retry_after),
+                )
+            )
+
+        hooks.setdefault("response", []).append(_record)
 
     async def _log_call(
         self, *, user_id: str | None, tool: str, status: str, latency_ms: int, error_code: str | None, request_id: str
@@ -116,6 +177,8 @@ class SwiggyFoodProvider:
                 return error.strip()
             if payload.get("message"):
                 return str(payload["message"])
+            if payload.get("statusMessage"):
+                return str(payload["statusMessage"])
             if payload.get("text"):
                 return str(payload["text"])[:300]
         return "Swiggy returned an error."
@@ -125,7 +188,7 @@ class SwiggyFoodProvider:
         """Return the tool payload from Swiggy's {success, data, message} envelope."""
         if not isinstance(payload, dict):
             return payload
-        if payload.get("success") is False:
+        if payload.get("success") is False or payload.get("successful") is False:
             raise RuntimeError(cls._error_message(payload))
         if "success" in payload and "data" in payload:
             return payload.get("data") if payload.get("data") is not None else {}
@@ -148,156 +211,359 @@ class SwiggyFoodProvider:
             )
         )
 
+    @staticmethod
+    def _is_rate_limit_text(text: str) -> bool:
+        lowered = text.lower()
+        return any(
+            token in lowered
+            for token in (
+                "too many requests",
+                "rate limit",
+                "rate-limit",
+                "ratelimit",
+                "429",
+                "-32000",
+            )
+        )
+
+    @staticmethod
+    def _exception_chain(exc: BaseException) -> list[BaseException]:
+        found: list[BaseException] = []
+        stack: list[BaseException] = [exc]
+        seen: set[int] = set()
+        while stack:
+            item = stack.pop()
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            found.append(item)
+            subs = getattr(item, "exceptions", None)
+            if subs:
+                stack.extend(sub for sub in subs if isinstance(sub, BaseException))
+        return found
+
+    @staticmethod
+    def _status_seen(responses: list[_HttpResult], start: int, status_code: int) -> bool:
+        return any(item.status_code == status_code for item in responses[start:])
+
+    @staticmethod
+    def _rate_limit_response(
+        responses: list[_HttpResult], start: int
+    ) -> _HttpResult | None:
+        for item in reversed(responses[start:]):
+            if item.status_code == 429:
+                return item
+        return None
+
+    def _classify_failure(
+        self, responses: list[_HttpResult], start: int, exc: BaseException
+    ) -> str:
+        if self._rate_limit_response(responses, start) is not None:
+            return "rate_limited"
+        if self._status_seen(responses, start, 401):
+            return "auth"
+        for item in self._exception_chain(exc):
+            code = getattr(item, "code", None)
+            if code in _RATE_LIMIT_CODES:
+                return "rate_limited"
+            if code in _AUTH_CODES:
+                return "auth"
+            text = str(item)
+            if self._is_rate_limit_text(text):
+                return "rate_limited"
+            if self._looks_like_auth_error(text):
+                return "auth"
+        return "other"
+
+    def _rate_limit_error(self, responses: list[_HttpResult], start: int) -> AppError:
+        result = self._rate_limit_response(responses, start)
+        wait = result.retry_after if result is not None else None
+        if wait is not None and wait > 0:
+            unit = "second" if wait == 1 else "seconds"
+            message = f"Swiggy is getting too many requests right now. Try again in {wait} {unit}."
+        else:
+            message = "Swiggy is getting too many requests right now. Wait a minute and try again."
+        return AppError("RATE_LIMITED", message, 429, retryable=True)
+
+    @staticmethod
+    def _auth_error() -> AppError:
+        return AppError("SWIGGY_AUTH_EXPIRED", "Swiggy sign-in expired. Reconnect Swiggy.", 401)
+
+    @staticmethod
+    async def _list_available_tools(session: Any) -> set[str]:
+        from mcp import types
+
+        available: set[str] = set()
+        cursor: str | None = None
+        while True:
+            params = types.PaginatedRequestParams(cursor=cursor) if cursor else None
+            response = await session.list_tools(params=params)
+            available.update(tool.name for tool in response.tools)
+            cursor = response.next_cursor
+            if not cursor:
+                break
+        return available
+
+    async def _open_session(self, user_id: str, token: str) -> _McpSessionState:
+        ClientSession, create_http, streamable = self._sdk()
+        responses: list[_HttpResult] = []
+        stack = AsyncExitStack()
+
+        async def _cleanup() -> None:
+            try:
+                await stack.aclose()
+            except Exception:
+                logger.debug("Failed to close Swiggy MCP transport cleanly", exc_info=True)
+
+        try:
+            http_client = create_http(headers=self._headers(token), timeout=None)
+            self._watch_responses(http_client, responses)
+            await stack.enter_async_context(http_client)
+            streams = await stack.enter_async_context(
+                streamable(self.settings.swiggy_mcp_url, http_client=http_client)
+            )
+            read_stream, write_stream = streams
+            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+            state = _McpSessionState(
+                user_id=user_id,
+                token=token,
+                session=session,
+                available=set(),
+                responses=responses,
+                stack=stack,
+            )
+            async with asyncio.timeout(MCP_TIMEOUT_SECONDS * 2):
+                await session.initialize()
+                state.available = await self._list_available_tools(session)
+            return state
+        except BaseException as exc:
+            await _cleanup()
+            kind = self._classify_failure(responses, 0, exc)
+            if kind == "rate_limited":
+                raise self._rate_limit_error(responses, 0) from exc
+            if kind == "auth":
+                raise self._auth_error() from exc
+            if isinstance(exc, AppError):
+                raise
+            if isinstance(exc, TimeoutError):
+                raise AppError(
+                    "MCP_TIMEOUT", "Swiggy is taking too long — try again.", 504, retryable=True
+                ) from exc
+            if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+                raise
+            raise AppError(
+                "MCP_UPSTREAM", "Swiggy MCP returned an error. Try again.", 502, retryable=True
+            ) from exc
+
+    async def _close_active_session(self) -> None:
+        state = self._active_session
+        self._active_session = None
+        if state is None:
+            return
+        try:
+            await state.stack.aclose()
+        except Exception:
+            logger.debug("Failed to close Swiggy MCP session cleanly", exc_info=True)
+
+    @asynccontextmanager
+    async def _session_scope(self, user_id: str):
+        self._scope_depth += 1
+        try:
+            yield
+        finally:
+            self._scope_depth -= 1
+            if self._scope_depth == 0:
+                await self._close_active_session()
+
+    async def _ensure_session(
+        self, user_id: str, *, token: str | None = None, replace: bool = False
+    ) -> _McpSessionState:
+        if self._active_session is not None and self._active_session.user_id != user_id:
+            await self._close_active_session()
+        if not replace and self._active_session is not None and self._active_session.user_id == user_id:
+            return self._active_session
+        if replace:
+            await self._close_active_session()
+        access_token = token or await get_valid_access_token(
+            self.session_factory, self.settings, user_id
+        )
+        state = await self._open_session(user_id, access_token)
+        self._active_session = state
+        return state
+
+    async def _run_tools(
+        self,
+        state: _McpSessionState,
+        calls: list[tuple[str, dict[str, Any]]],
+        *,
+        tolerant: bool,
+    ) -> list[ToolOutput]:
+        outputs: list[ToolOutput] = []
+        for name, args in calls:
+            if name not in state.available:
+                message = f"Swiggy does not provide the required `{name}` capability."
+                if tolerant:
+                    outputs.append(ToolOutput(name, error=message))
+                    continue
+                raise AppError("MCP_CAPABILITY_UNAVAILABLE", message, 502)
+            before = len(state.responses)
+            try:
+                async with asyncio.timeout(MCP_TIMEOUT_SECONDS * 2):
+                    result = await state.session.call_tool(name, args)
+            except TimeoutError as exc:
+                raise AppError(
+                    "MCP_TIMEOUT", "Swiggy is taking too long — try again.", 504, retryable=True
+                ) from exc
+            except Exception as exc:
+                kind = self._classify_failure(state.responses, before, exc)
+                if kind == "rate_limited":
+                    raise self._rate_limit_error(state.responses, before) from exc
+                if kind == "auth":
+                    raise self._auth_error() from exc
+                message = str(exc) or "Swiggy call failed."
+                if tolerant:
+                    outputs.append(ToolOutput(name, error=message))
+                    continue
+                raise AppError(
+                    "MCP_UPSTREAM", "Swiggy MCP returned an error. Try again.", 502, retryable=True
+                ) from exc
+            if self._rate_limit_response(state.responses, before) is not None:
+                raise self._rate_limit_error(state.responses, before)
+            if self._status_seen(state.responses, before, 401):
+                raise self._auth_error()
+            is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
+            payload = self._parse_result(result)
+            if is_error:
+                message = self._error_message(payload)
+                if self._is_rate_limit_text(message):
+                    raise self._rate_limit_error(state.responses, before)
+                if self._looks_like_auth_error(message):
+                    raise self._auth_error()
+                if tolerant:
+                    outputs.append(ToolOutput(name, error=message))
+                    continue
+                raise AppError(
+                    "MCP_UPSTREAM",
+                    message[:300] or "Swiggy returned an error.",
+                    502,
+                    retryable=True,
+                )
+            try:
+                data = self._unwrap(payload)
+            except RuntimeError as exc:
+                message = str(exc)
+                if self._is_rate_limit_text(message):
+                    raise self._rate_limit_error(state.responses, before)
+                if self._looks_like_auth_error(message):
+                    raise self._auth_error()
+                if tolerant:
+                    outputs.append(ToolOutput(name, error=message))
+                    continue
+                raise AppError(
+                    "MCP_UPSTREAM",
+                    "Swiggy MCP returned an error. Try again.",
+                    502,
+                    retryable=True,
+                ) from exc
+            outputs.append(ToolOutput(name, data=data))
+        return outputs
+
     async def _run_batch(
         self, token: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool
     ) -> list[ToolOutput]:
-        from mcp import types
-
-        ClientSession, create_http, streamable = self._sdk()
-        outputs: list[ToolOutput] = []
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"}
-
-        async def _work() -> list[ToolOutput]:
-            http_client = create_http(headers=headers, timeout=None)
-            async with (
-                http_client,
-                streamable(self.settings.swiggy_mcp_url, http_client=http_client) as (read_stream, write_stream),
-                ClientSession(read_stream, write_stream) as session,
-            ):
-                await session.initialize()
-                available: set[str] = set()
-                cursor: str | None = None
-                while True:
-                    params = types.PaginatedRequestParams(cursor=cursor) if cursor else None
-                    response = await session.list_tools(params=params)
-                    available.update(tool.name for tool in response.tools)
-                    cursor = response.next_cursor
-                    if not cursor:
-                        break
-                for name, args in calls:
-                    if name not in available:
-                        message = f"Swiggy does not provide the required `{name}` capability."
-                        if tolerant:
-                            outputs.append(ToolOutput(name, error=message))
-                            continue
-                        raise AppError("MCP_CAPABILITY_UNAVAILABLE", message, 502)
-                    try:
-                        result = await session.call_tool(name, args)
-                    except Exception as exc:
-                        message = str(exc) or "Swiggy call failed."
-                        if tolerant and not self._looks_like_auth_error(message):
-                            outputs.append(ToolOutput(name, error=message))
-                            continue
-                        raise
-                    is_error = bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
-                    payload = self._parse_result(result)
-                    if is_error:
-                        message = self._error_message(payload)
-                        if tolerant and not self._looks_like_auth_error(message):
-                            outputs.append(ToolOutput(name, error=message))
-                            continue
-                        raise RuntimeError(f"{name}: {message[:300]}")
-                    try:
-                        data = self._unwrap(payload)
-                    except RuntimeError as exc:
-                        if tolerant and not self._looks_like_auth_error(str(exc)):
-                            outputs.append(ToolOutput(name, error=str(exc)))
-                            continue
-                        raise RuntimeError(f"{name}: {exc}") from exc
-                    outputs.append(ToolOutput(name, data=data))
-            return outputs
-
+        """Run one batch in its own session (kept for focused transport tests)."""
+        state = await self._open_session("", token)
         try:
-            async with asyncio.timeout(MCP_TIMEOUT_SECONDS * 2):
-                return await _work()
-        except TimeoutError as exc:
-            raise AppError("MCP_TIMEOUT", "Swiggy is taking too long — try again.", 504, retryable=True) from exc
+            return await self._run_tools(state, calls, tolerant=tolerant)
+        finally:
+            try:
+                await state.stack.aclose()
+            except Exception:
+                logger.debug("Failed to close Swiggy MCP session cleanly", exc_info=True)
 
     async def _call_tools(
         self, user_id: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool = False
     ) -> list[ToolOutput]:
-        """Execute tools inside one MCP session, refreshing once on 401."""
+        """Execute tools inside the current operation's MCP session, refreshing once on 401."""
         request_id = uuid.uuid4().hex[:12]
-
+        owns_session = not (
+            self._active_session is not None and self._active_session.user_id == user_id
+        )
+        retry_token: str | None = None
         try:
-            token = await get_valid_access_token(self.session_factory, self.settings, user_id)
-        except AppError as exc:
-            await self._log_call(
-                user_id=user_id,
-                tool=calls[0][0] if calls else "unknown",
-                status="error",
-                latency_ms=0,
-                error_code=exc.code,
-                request_id=request_id,
-            )
-            raise
-
-        for attempt in range(2):
-            started = time.perf_counter()
-            try:
-                outputs = await self._run_batch(token, calls, tolerant=tolerant)
-                elapsed = int((time.perf_counter() - started) * 1000)
-                for output in outputs:
-                    await self._log_call(
-                        user_id=user_id,
-                        tool=output.name,
-                        status="error" if output.error else "ok",
-                        latency_ms=elapsed,
-                        error_code="MCP_TOOL_ERROR" if output.error else None,
-                        request_id=request_id,
+            for attempt in range(2):
+                started = time.perf_counter()
+                try:
+                    state = await self._ensure_session(
+                        user_id, token=retry_token, replace=retry_token is not None
                     )
-                return outputs
-            except AppError as exc:
-                elapsed = int((time.perf_counter() - started) * 1000)
-                for name, _ in calls:
-                    await self._log_call(
-                        user_id=user_id,
-                        tool=name,
-                        status="timeout" if exc.code == "MCP_TIMEOUT" else "error",
-                        latency_ms=elapsed,
-                        error_code=exc.code,
-                        request_id=request_id,
-                    )
-                raise
-            except Exception as exc:
-                elapsed = int((time.perf_counter() - started) * 1000)
-                message = str(exc)
-                auth_error = self._looks_like_auth_error(message)
-                if auth_error and attempt == 0:
-                    try:
-                        token = await get_valid_access_token(
-                            self.session_factory, self.settings, user_id, force_refresh=True
-                        )
-                        continue
-                    except AppError as refresh_exc:
+                    retry_token = None
+                    outputs = await self._run_tools(state, calls, tolerant=tolerant)
+                    elapsed = int((time.perf_counter() - started) * 1000)
+                    for output in outputs:
                         await self._log_call(
                             user_id=user_id,
-                            tool=calls[0][0] if calls else "unknown",
-                            status="error",
-                            latency_ms=int((time.perf_counter() - started) * 1000),
-                            error_code=refresh_exc.code,
+                            tool=output.name,
+                            status="error" if output.error else "ok",
+                            latency_ms=elapsed,
+                            error_code="MCP_TOOL_ERROR" if output.error else None,
                             request_id=request_id,
                         )
-                        raise refresh_exc
-                code = "SWIGGY_AUTH_EXPIRED" if auth_error else "MCP_UPSTREAM"
-                status_code = 401 if auth_error else 502
-                for name, _ in calls:
-                    await self._log_call(
-                        user_id=user_id,
-                        tool=name,
-                        status="error",
-                        latency_ms=elapsed,
-                        error_code=code,
-                        request_id=request_id,
-                    )
-                if auth_error:
+                    return outputs
+                except AppError as exc:
+                    elapsed = int((time.perf_counter() - started) * 1000)
+                    if exc.code == "SWIGGY_AUTH_EXPIRED" and attempt == 0:
+                        await self._close_active_session()
+                        try:
+                            retry_token = await get_valid_access_token(
+                                self.session_factory,
+                                self.settings,
+                                user_id,
+                                force_refresh=True,
+                            )
+                        except AppError as refresh_exc:
+                            for name, _ in calls:
+                                await self._log_call(
+                                    user_id=user_id,
+                                    tool=name,
+                                    status="error",
+                                    latency_ms=elapsed,
+                                    error_code=refresh_exc.code,
+                                    request_id=request_id,
+                                )
+                            raise refresh_exc from exc
+                        continue
+                    for name, _ in calls:
+                        await self._log_call(
+                            user_id=user_id,
+                            tool=name,
+                            status="timeout" if exc.code == "MCP_TIMEOUT" else "error",
+                            latency_ms=elapsed,
+                            error_code=exc.code,
+                            request_id=request_id,
+                        )
+                    raise
+                except Exception as exc:
+                    elapsed = int((time.perf_counter() - started) * 1000)
+                    for name, _ in calls:
+                        await self._log_call(
+                            user_id=user_id,
+                            tool=name,
+                            status="error",
+                            latency_ms=elapsed,
+                            error_code="MCP_UPSTREAM",
+                            request_id=request_id,
+                        )
                     raise AppError(
-                        "SWIGGY_AUTH_EXPIRED", "Swiggy sign-in expired. Reconnect Swiggy.", status_code
+                        "MCP_UPSTREAM",
+                        "Swiggy MCP returned an error. Try again.",
+                        502,
+                        retryable=True,
                     ) from exc
-                raise AppError(
-                    "MCP_UPSTREAM", "Swiggy MCP returned an error. Try again.", status_code, retryable=True
-                ) from exc
-        raise AppError("MCP_UPSTREAM", "Swiggy MCP call failed.", 502, retryable=True)
+            raise AppError("MCP_UPSTREAM", "Swiggy MCP call failed.", 502, retryable=True)
+        finally:
+            if owns_session:
+                await self._close_active_session()
 
     async def _call_tool(self, user_id: str, name: str, arguments: dict[str, Any]) -> Any:
         outputs = await self._call_tools(user_id, [(name, arguments)])
@@ -550,11 +816,28 @@ class SwiggyFoodProvider:
 
     @staticmethod
     def _cart_payload(data: Any) -> dict[str, Any]:
-        """Unwrap the extra `data` layer used by cart tools."""
+        """Unwrap the extra `data` layer used by cart tools.
+
+        Live Swiggy returns `{successful: true, data: null}` when the cart is empty, so a
+        successful null payload normalizes to an empty cart instead of an unreadable response.
+        """
         if not isinstance(data, dict):
             return {}
-        inner = data.get("data")
-        return inner if isinstance(inner, dict) else data
+        if data.get("success") is False or data.get("successful") is False:
+            return {}
+        root = data
+        payload = data
+        while isinstance(payload.get("data"), dict):
+            payload = payload["data"]
+        if "data" in payload and payload.get("data") is None:
+            succeeded = (
+                root.get("successful") is True
+                or root.get("statusCode") == 0
+                or payload.get("successful") is True
+                or payload.get("statusCode") == 0
+            )
+            return {"items": []} if succeeded else {}
+        return payload
 
     @staticmethod
     def _cart_item(candidate: MealCandidate) -> dict[str, Any]:
