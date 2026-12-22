@@ -140,7 +140,7 @@ def test_dev_login_bootstrap_and_full_onboarding_journey(client) -> None:
     hostels = client.get("/v1/hostels", headers=headers).json()["items"]
     assert len(hostels) == 1
     hostel = hostels[0]
-    assert hostel["id"] == "h_block_a" and hostel["name"] == "Block A" and hostel["mess_close_time"] == "19:30"
+    assert hostel["id"] == "h_block_a" and hostel["name"] == "Block A" and hostel["mess_close_time"] == "22:00"
     assert "CMRCET" in hostel["campus"]
 
     # Completion is blocked until a hostel + at least 3 dislikes exist.
