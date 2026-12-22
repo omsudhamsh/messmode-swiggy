@@ -8,12 +8,20 @@ from fastapi.responses import JSONResponse
 class AppError(Exception):
     """Canonical API error; rendered as {"error": {code, message, retryable}}."""
 
-    def __init__(self, code: str, message: str, status_code: int = 400, retryable: bool = False):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status_code: int = 400,
+        retryable: bool = False,
+        retry_after: int | None = None,
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 def error_body(code: str, message: str, retryable: bool = False) -> dict:

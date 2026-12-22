@@ -32,12 +32,13 @@ from app.services.ranking import MIN_WINDOW_MINUTES, RankedMeal, rank_meals
 RECS_TTL_MINUTES = 150
 EMPTY_RECS_TTL_MINUTES = 10
 SWIGGY_COOLDOWN_SECONDS = 120
+SWIGGY_RATE_LIMIT_COOLDOWN_SECONDS = 60
 NUDGE_LEAD_MINUTES = 90
 NUDGE_TITLE = "Tonight's mess has a dish you usually skip."
 RANK_ORDER = {"cheapest": 0, "fastest": 1, "best_value": 2}
 
 # If Swiggy MCP fails, don't hammer it on every Tonight refresh for the next two minutes.
-_SWIGGY_COOLDOWN: dict[str, float] = {}
+_SWIGGY_COOLDOWN: dict[str, tuple[float, str]] = {}
 
 
 def reset_swiggy_cooldown() -> None:
@@ -150,7 +151,8 @@ async def ensure_recommendations(
     """
     desired = await desired_provider_name(db, settings, user)
     now_utc = utcnow_naive()
-    cooling = _SWIGGY_COOLDOWN.get(user.id, 0.0) > time.monotonic()
+    cooldown = _SWIGGY_COOLDOWN.get(user.id)
+    cooling = bool(cooldown and cooldown[0] > time.monotonic())
     cache_fresh = bool(nudge.recs_batch and nudge.recs_expires_at and nudge.recs_expires_at > now_utc)
 
     if cache_fresh and nudge.recs_batch:
@@ -184,8 +186,8 @@ async def ensure_recommendations(
 
     if provider_used == "swiggy" and window_minutes <= MIN_WINDOW_MINUTES:
         note = None  # rank_meals returns the "too late to order" note without a network call
-    elif provider_used == "swiggy" and cooling:
-        note = "Swiggy is unavailable right now. Try again in a moment."
+    elif provider_used == "swiggy" and cooling and cooldown is not None:
+        note = cooldown[1]
     else:
         try:
             candidates = await _search(provider_used)
@@ -193,7 +195,18 @@ async def ensure_recommendations(
             if provider_used == "mock":
                 raise
             if exc.code in {"MCP_TIMEOUT", "MCP_UPSTREAM"}:
-                _SWIGGY_COOLDOWN[user.id] = time.monotonic() + SWIGGY_COOLDOWN_SECONDS
+                _SWIGGY_COOLDOWN[user.id] = (
+                    time.monotonic() + SWIGGY_COOLDOWN_SECONDS,
+                    exc.message,
+                )
+            elif exc.code == "RATE_LIMITED":
+                wait = (
+                    exc.retry_after
+                    if exc.retry_after and exc.retry_after > 0
+                    else SWIGGY_RATE_LIMIT_COOLDOWN_SECONDS
+                )
+                _SWIGGY_COOLDOWN[user.id] = (time.monotonic() + wait, exc.message)
+                empty_cache_ttl_minutes = min(empty_cache_ttl_minutes, 1)
             note = exc.message
             candidates = []
 

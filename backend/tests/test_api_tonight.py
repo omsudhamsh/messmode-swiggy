@@ -521,6 +521,53 @@ def test_swiggy_failure_shows_honest_empty_state_and_reuses_cached_note(make_cli
     assert len(nudges) == 1 and nudges[0].recs_provider == "swiggy" and nudges[0].recs_note
 
 
+def test_swiggy_rate_limit_shows_honest_note_and_short_cache(make_client, monkeypatch) -> None:
+    c = make_client(food_provider="swiggy")
+    headers = auth_headers(c)
+
+    async def _link(db):
+        db.add(
+            SwiggyLink(
+                user_id="u_demo_aarav",
+                access_token_enc="enc-access",
+                refresh_token_enc="enc-refresh",
+                expires_at=utcnow_naive() + timedelta(days=4),
+                scope="mcp:tools",
+                status="active",
+            )
+        )
+
+    run_db(c, _link)
+    calls = {"count": 0}
+    message = "Swiggy is getting too many requests right now. Try again in 30 seconds."
+
+    async def _limited(self, user, query):
+        calls["count"] += 1
+        raise AppError("RATE_LIMITED", message, 429, retryable=True, retry_after=30)
+
+    monkeypatch.setattr(SwiggyFoodProvider, "search_meals", _limited)
+
+    thu = thursday()
+    body = get_tonight(c, headers, day=thu, hour=18, minute=5)
+    assert body["recommendations"] == []
+    assert body["recommendations_note"] == message
+    assert calls["count"] == 1
+
+    cached = get_tonight(c, headers, day=thu, hour=18, minute=6)
+    assert cached["recommendations_note"] == message
+    assert calls["count"] == 1
+
+    async def _expiry(db):
+        nudge = (
+            await db.execute(
+                select(Nudge).where(Nudge.user_id == "u_demo_aarav", Nudge.service_date == thu)
+            )
+        ).scalar_one()
+        return nudge.recs_expires_at
+
+    assert run_db(c, _expiry) <= utcnow_naive() + timedelta(minutes=2)
+
+
 def test_auto_provider_uses_live_swiggy_for_linked_users(make_client, monkeypatch) -> None:
     c = make_client(food_provider="auto")
     headers = auth_headers(c)

@@ -219,6 +219,7 @@ def test_search_meals_never_clobbers_an_existing_swiggy_cart(tmp_path) -> None:
         asyncio.run(provider.search_meals(USER, _query()))
     assert exc.value.code == "SWIGGY_CART_BUSY"
     assert not [name for name, _ in provider.calls if name == "update_food_cart"]
+    assert not [name for name, _ in provider.calls if name == "flush_food_cart"]
 
 
 def test_search_meals_surfaces_quote_cart_cleanup_failure(tmp_path) -> None:
@@ -229,6 +230,27 @@ def test_search_meals_surfaces_quote_cart_cleanup_failure(tmp_path) -> None:
         asyncio.run(provider.search_meals(USER, _query()))
 
     assert exc.value.code == "MCP_UPSTREAM"
+
+
+@pytest.mark.parametrize(
+    "update_response",
+    [
+        RuntimeError("update failed"),
+        {"data": {"cart_id": "c1", "items": []}},
+    ],
+    ids=["all-updates-failed", "missing-pricing"],
+)
+def test_search_meals_cleans_up_quote_cart_when_updates_or_pricing_fail(
+    tmp_path, update_response
+) -> None:
+    provider = _search_provider(tmp_path)
+    provider.responses["update_food_cart"] = update_response
+
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider.search_meals(USER, _query()))
+
+    assert exc.value.code == "MCP_UPSTREAM"
+    assert [name for name, _ in provider.calls].count("flush_food_cart") == 1
 
 
 def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> None:
@@ -295,10 +317,7 @@ def test_build_cart_uses_documented_cart_shape_and_reads_pricing(tmp_path) -> No
     assert update_call["addressId"] == "a1"
     assert "items" not in update_call
     get_calls = [args for name, args in provider.calls if name == "get_food_cart"]
-    assert get_calls == [
-        {"addressId": "a1"},
-        {"addressId": "a1", "restaurantName": "Live Kitchen"},
-    ]
+    assert get_calls == [{"addressId": "a1"}]
 
 
 def test_build_cart_accepts_live_empty_cart_envelope(tmp_path) -> None:
@@ -347,6 +366,57 @@ def test_build_cart_accepts_live_empty_cart_envelope(tmp_path) -> None:
 
     cart = asyncio.run(provider.build_cart(USER, candidate))
     assert cart.to_pay == 107
+
+
+def test_build_cart_falls_back_to_cart_read_when_update_lacks_quote(tmp_path) -> None:
+    cart_payload = {
+        "data": {
+            "cart_id": "cart_fallback",
+            "restaurant": {"id": "r1", "name": "Live Kitchen"},
+            "items": [
+                {"menu_item_id": "m1", "name": "Veg Thali", "quantity": 1, "final_price": 90}
+            ],
+            "pricing": {"item_total": 90, "delivery_charge": 12, "taxes_and_charges": 5, "to_pay": 107},
+        }
+    }
+    reads = 0
+
+    def get_cart(_args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {"statusCode": 0, "successful": True, "data": None}
+        return cart_payload
+
+    provider = FakeSwiggy(
+        make_settings(tmp_path),
+        {
+            "update_food_cart": {"statusCode": 0, "successful": True, "data": None},
+            "get_food_cart": get_cart,
+        },
+    )
+    candidate = MealCandidate(
+        provider="swiggy",
+        restaurant_id="r1",
+        restaurant_name="Live Kitchen",
+        item_id="m1",
+        item_name="Veg Thali",
+        price=90,
+        eta_min=25,
+        rating=4.3,
+        estimated_to_pay=107,
+        diet="veg",
+        raw={"address_id": "a1", "address_label": "Hostel Block A", "cart_variants": {}},
+    )
+
+    cart = asyncio.run(provider.build_cart(USER, candidate))
+
+    assert cart.to_pay == 107 and cart.items[0].name == "Veg Thali"
+    get_calls = [args for name, args in provider.calls if name == "get_food_cart"]
+    assert get_calls == [
+        {"addressId": "a1"},
+        {"addressId": "a1", "restaurantName": "Live Kitchen"},
+    ]
 
 
 def test_build_cart_does_not_invent_fee_breakdown_or_item_price(tmp_path) -> None:
@@ -633,23 +703,90 @@ def test_mcp_batch_uses_oauth_bearer_and_checks_server_tool_list(tmp_path, monke
 
 def test_call_tools_gets_linked_users_oauth_token(tmp_path, monkeypatch) -> None:
     provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=object())
-    observed: dict[str, Any] = {}
+    observed: dict[str, Any] = {"token_calls": [], "open_calls": [], "run_calls": []}
+
+    class DummyStack:
+        async def aclose(self):
+            return None
 
     async def get_token(_session_factory, _settings, user_id, *, force_refresh=False):
-        observed["user_id"] = user_id
-        observed["force_refresh"] = force_refresh
+        observed["token_calls"].append((user_id, force_refresh))
         return "decrypted-linked-token"
 
-    async def run_batch(token, calls, *, tolerant):
-        observed["token"] = token
-        observed["calls"] = calls
-        return [ToolOutput("get_addresses", data={"addresses": []})]
+    async def open_session(user_id, token):
+        observed["open_calls"].append((user_id, token))
+        return SimpleNamespace(
+            user_id=user_id,
+            token=token,
+            session=None,
+            available={"get_addresses"},
+            responses=[],
+            stack=DummyStack(),
+        )
+
+    async def run_tools(state, calls, *, tolerant):
+        observed["run_calls"].append((state.token, calls))
+        return [ToolOutput(name=name, data={"addresses": []}) for name, _ in calls]
 
     async def skip_logging(**_kwargs):
         return None
 
     monkeypatch.setattr("app.providers.food.swiggy.get_valid_access_token", get_token)
-    monkeypatch.setattr(provider, "_run_batch", run_batch)
+    monkeypatch.setattr(provider, "_open_session", open_session)
+    monkeypatch.setattr(provider, "_run_tools", run_tools)
+    monkeypatch.setattr(provider, "_log_call", skip_logging)
+
+    async def _run_both():
+        async with provider._session_scope("linked-user"):
+            first = await provider._call_tools("linked-user", [("get_addresses", {"page": 1})])
+            second = await provider._call_tools("linked-user", [("get_addresses", {"page": 2})])
+            return first, second
+
+    first, second = asyncio.run(_run_both())
+
+    assert first[0].data == {"addresses": []} and second[0].data == {"addresses": []}
+    assert observed["token_calls"] == [("linked-user", False)]
+    assert observed["open_calls"] == [("linked-user", "decrypted-linked-token")]
+    assert [calls for _, calls in observed["run_calls"]] == [
+        [("get_addresses", {"page": 1})],
+        [("get_addresses", {"page": 2})],
+    ]
+
+
+def test_call_tools_refreshes_token_once_and_replaces_mcp_session(tmp_path, monkeypatch) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=object())
+    observed: dict[str, Any] = {"token_calls": [], "open_tokens": []}
+
+    class DummyStack:
+        async def aclose(self):
+            return None
+
+    async def get_token(_session_factory, _settings, user_id, *, force_refresh=False):
+        observed["token_calls"].append(force_refresh)
+        return "refreshed-token" if force_refresh else "expired-token"
+
+    async def open_session(user_id, token):
+        observed["open_tokens"].append(token)
+        return SimpleNamespace(
+            user_id=user_id,
+            token=token,
+            session=None,
+            available={"get_addresses"},
+            responses=[],
+            stack=DummyStack(),
+        )
+
+    async def run_tools(state, calls, *, tolerant):
+        if state.token == "expired-token":
+            raise AppError("SWIGGY_AUTH_EXPIRED", "Swiggy sign-in expired. Reconnect Swiggy.", 401)
+        return [ToolOutput(name=name, data={"addresses": []}) for name, _ in calls]
+
+    async def skip_logging(**_kwargs):
+        return None
+
+    monkeypatch.setattr("app.providers.food.swiggy.get_valid_access_token", get_token)
+    monkeypatch.setattr(provider, "_open_session", open_session)
+    monkeypatch.setattr(provider, "_run_tools", run_tools)
     monkeypatch.setattr(provider, "_log_call", skip_logging)
 
     result = asyncio.run(
@@ -657,12 +794,68 @@ def test_call_tools_gets_linked_users_oauth_token(tmp_path, monkeypatch) -> None
     )
 
     assert result[0].data == {"addresses": []}
-    assert observed == {
-        "user_id": "linked-user",
-        "force_refresh": False,
-        "token": "decrypted-linked-token",
-        "calls": [("get_addresses", {"page": 1})],
-    }
+    assert observed["token_calls"] == [False, True]
+    assert observed["open_tokens"] == ["expired-token", "refreshed-token"]
+
+
+def test_rate_limited_mcp_call_uses_response_status_and_retry_after(tmp_path) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=None)
+    http_client = SimpleNamespace(event_hooks={})
+    responses: list[Any] = []
+    provider._watch_responses(http_client, responses)
+    hooks = http_client.event_hooks["response"]
+
+    class FakeSession:
+        async def call_tool(self, name, args):
+            for hook in hooks:
+                await hook(SimpleNamespace(status_code=429, headers={"retry-after": "45"}))
+            raise RuntimeError("Server returned an error response")
+
+    state = SimpleNamespace(
+        user_id="u_live",
+        token="token",
+        session=FakeSession(),
+        available={"get_addresses"},
+        responses=responses,
+        stack=None,
+    )
+
+    for tolerant in (False, True):
+        responses.clear()
+        with pytest.raises(AppError) as exc:
+            asyncio.run(
+                provider._run_tools(state, [("get_addresses", {})], tolerant=tolerant)
+            )
+        assert exc.value.code == "RATE_LIMITED"
+        assert exc.value.status_code == 429
+        assert exc.value.retryable is True
+        assert exc.value.retry_after == 45
+        assert "45 seconds" in exc.value.message
+
+
+def test_rate_limited_jsonrpc_code_is_mapped_even_without_http_429(tmp_path) -> None:
+    provider = SwiggyFoodProvider(make_settings(tmp_path), session_factory=None)
+
+    class FakeRpcError(Exception):
+        code = -32000
+
+    class FakeSession:
+        async def call_tool(self, name, args):
+            raise FakeRpcError("Server returned an error response")
+
+    state = SimpleNamespace(
+        user_id="u_live",
+        token="token",
+        session=FakeSession(),
+        available={"get_addresses"},
+        responses=[],
+        stack=None,
+    )
+
+    with pytest.raises(AppError) as exc:
+        asyncio.run(provider._run_tools(state, [("get_addresses", {})], tolerant=False))
+    assert exc.value.code == "RATE_LIMITED"
+    assert exc.value.status_code == 429 and exc.value.retryable is True
 
 
 def test_mcp_batch_reports_missing_server_capability(tmp_path, monkeypatch) -> None:

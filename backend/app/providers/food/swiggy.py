@@ -7,10 +7,13 @@ import math
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from functools import wraps
 from typing import Any
 
 from app.core.config import Settings
@@ -61,6 +64,26 @@ class _McpSessionState:
     stack: AsyncExitStack
 
 
+@dataclass
+class _McpSessionScope:
+    user_id: str
+    session: _McpSessionState | None = None
+
+
+_current_scope: ContextVar[_McpSessionScope | None] = ContextVar("swiggy_mcp_scope", default=None)
+
+
+def _uses_mcp_session[Method: Callable[..., Awaitable[Any]]](method: Method) -> Method:
+    """Reuse one MCP session across every tool call made by a high-level provider method."""
+
+    @wraps(method)
+    async def wrapper(self: Any, user: Any, *args: Any, **kwargs: Any) -> Any:
+        async with self._session_scope(user.id):
+            return await method(self, user, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
+
+
 def _retry_after_seconds(value: str | None) -> int | None:
     if not value:
         return None
@@ -72,8 +95,8 @@ def _retry_after_seconds(value: str | None) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(0, math.ceil((when - datetime.now(timezone.utc)).total_seconds()))
+        when = when.replace(tzinfo=UTC)
+    return max(0, math.ceil((when - datetime.now(UTC)).total_seconds()))
 
 
 class SwiggyFoodProvider:
@@ -89,8 +112,6 @@ class SwiggyFoodProvider:
     def __init__(self, settings: Settings, session_factory: Any):
         self.settings = settings
         self.session_factory = session_factory
-        self._active_session: _McpSessionState | None = None
-        self._scope_depth = 0
 
     # ------------------------------------------------------------------ MCP plumbing
     def _sdk(self) -> tuple[Any, Any, Any]:
@@ -283,7 +304,13 @@ class SwiggyFoodProvider:
             message = f"Swiggy is getting too many requests right now. Try again in {wait} {unit}."
         else:
             message = "Swiggy is getting too many requests right now. Wait a minute and try again."
-        return AppError("RATE_LIMITED", message, 429, retryable=True)
+        return AppError(
+            "RATE_LIMITED",
+            message,
+            429,
+            retryable=True,
+            retry_after=wait if wait is not None and wait > 0 else None,
+        )
 
     @staticmethod
     def _auth_error() -> AppError:
@@ -355,40 +382,53 @@ class SwiggyFoodProvider:
                 "MCP_UPSTREAM", "Swiggy MCP returned an error. Try again.", 502, retryable=True
             ) from exc
 
-    async def _close_active_session(self) -> None:
-        state = self._active_session
-        self._active_session = None
-        if state is None:
-            return
+    @staticmethod
+    async def _close_transport(state: _McpSessionState) -> None:
         try:
             await state.stack.aclose()
         except Exception:
             logger.debug("Failed to close Swiggy MCP session cleanly", exc_info=True)
 
+    async def _close_active_session(self) -> None:
+        scope = _current_scope.get()
+        if scope is None or scope.session is None:
+            return
+        state = scope.session
+        scope.session = None
+        await self._close_transport(state)
+
     @asynccontextmanager
     async def _session_scope(self, user_id: str):
-        self._scope_depth += 1
+        existing = _current_scope.get()
+        if existing is not None and existing.user_id == user_id:
+            yield
+            return
+        scope = _McpSessionScope(user_id=user_id)
+        token = _current_scope.set(scope)
         try:
             yield
         finally:
-            self._scope_depth -= 1
-            if self._scope_depth == 0:
-                await self._close_active_session()
+            _current_scope.reset(token)
+            state = scope.session
+            scope.session = None
+            if state is not None:
+                await self._close_transport(state)
 
     async def _ensure_session(
         self, user_id: str, *, token: str | None = None, replace: bool = False
     ) -> _McpSessionState:
-        if self._active_session is not None and self._active_session.user_id != user_id:
-            await self._close_active_session()
-        if not replace and self._active_session is not None and self._active_session.user_id == user_id:
-            return self._active_session
+        scope = _current_scope.get()
+        if scope is None or scope.user_id != user_id:
+            raise RuntimeError("Swiggy MCP call must run inside a session scope.")
         if replace:
             await self._close_active_session()
+        elif scope.session is not None:
+            return scope.session
         access_token = token or await get_valid_access_token(
             self.session_factory, self.settings, user_id
         )
         state = await self._open_session(user_id, access_token)
-        self._active_session = state
+        scope.session = state
         return state
 
     async def _run_tools(
@@ -453,9 +493,9 @@ class SwiggyFoodProvider:
             except RuntimeError as exc:
                 message = str(exc)
                 if self._is_rate_limit_text(message):
-                    raise self._rate_limit_error(state.responses, before)
+                    raise self._rate_limit_error(state.responses, before) from exc
                 if self._looks_like_auth_error(message):
-                    raise self._auth_error()
+                    raise self._auth_error() from exc
                 if tolerant:
                     outputs.append(ToolOutput(name, error=message))
                     continue
@@ -485,85 +525,85 @@ class SwiggyFoodProvider:
         self, user_id: str, calls: list[tuple[str, dict[str, Any]]], *, tolerant: bool = False
     ) -> list[ToolOutput]:
         """Execute tools inside the current operation's MCP session, refreshing once on 401."""
+        scope = _current_scope.get()
+        if scope is None or scope.user_id != user_id:
+            async with self._session_scope(user_id):
+                return await self._call_tools(user_id, calls, tolerant=tolerant)
+
         request_id = uuid.uuid4().hex[:12]
-        owns_session = not (
-            self._active_session is not None and self._active_session.user_id == user_id
-        )
         retry_token: str | None = None
-        try:
-            for attempt in range(2):
-                started = time.perf_counter()
-                try:
-                    state = await self._ensure_session(
-                        user_id, token=retry_token, replace=retry_token is not None
+        for attempt in range(2):
+            started = time.perf_counter()
+            try:
+                state = await self._ensure_session(
+                    user_id, token=retry_token, replace=retry_token is not None
+                )
+                retry_token = None
+                outputs = await self._run_tools(state, calls, tolerant=tolerant)
+                elapsed = int((time.perf_counter() - started) * 1000)
+                for output in outputs:
+                    await self._log_call(
+                        user_id=user_id,
+                        tool=output.name,
+                        status="error" if output.error else "ok",
+                        latency_ms=elapsed,
+                        error_code="MCP_TOOL_ERROR" if output.error else None,
+                        request_id=request_id,
                     )
-                    retry_token = None
-                    outputs = await self._run_tools(state, calls, tolerant=tolerant)
-                    elapsed = int((time.perf_counter() - started) * 1000)
-                    for output in outputs:
-                        await self._log_call(
-                            user_id=user_id,
-                            tool=output.name,
-                            status="error" if output.error else "ok",
-                            latency_ms=elapsed,
-                            error_code="MCP_TOOL_ERROR" if output.error else None,
-                            request_id=request_id,
+                return outputs
+            except AppError as exc:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                if exc.code == "RATE_LIMITED":
+                    logger.warning("Swiggy MCP rate limited requests for user %s", user_id)
+                if exc.code == "SWIGGY_AUTH_EXPIRED" and attempt == 0:
+                    await self._close_active_session()
+                    try:
+                        retry_token = await get_valid_access_token(
+                            self.session_factory,
+                            self.settings,
+                            user_id,
+                            force_refresh=True,
                         )
-                    return outputs
-                except AppError as exc:
-                    elapsed = int((time.perf_counter() - started) * 1000)
-                    if exc.code == "SWIGGY_AUTH_EXPIRED" and attempt == 0:
-                        await self._close_active_session()
-                        try:
-                            retry_token = await get_valid_access_token(
-                                self.session_factory,
-                                self.settings,
-                                user_id,
-                                force_refresh=True,
+                    except AppError as refresh_exc:
+                        for name, _ in calls:
+                            await self._log_call(
+                                user_id=user_id,
+                                tool=name,
+                                status="error",
+                                latency_ms=elapsed,
+                                error_code=refresh_exc.code,
+                                request_id=request_id,
                             )
-                        except AppError as refresh_exc:
-                            for name, _ in calls:
-                                await self._log_call(
-                                    user_id=user_id,
-                                    tool=name,
-                                    status="error",
-                                    latency_ms=elapsed,
-                                    error_code=refresh_exc.code,
-                                    request_id=request_id,
-                                )
-                            raise refresh_exc from exc
-                        continue
-                    for name, _ in calls:
-                        await self._log_call(
-                            user_id=user_id,
-                            tool=name,
-                            status="timeout" if exc.code == "MCP_TIMEOUT" else "error",
-                            latency_ms=elapsed,
-                            error_code=exc.code,
-                            request_id=request_id,
-                        )
-                    raise
-                except Exception as exc:
-                    elapsed = int((time.perf_counter() - started) * 1000)
-                    for name, _ in calls:
-                        await self._log_call(
-                            user_id=user_id,
-                            tool=name,
-                            status="error",
-                            latency_ms=elapsed,
-                            error_code="MCP_UPSTREAM",
-                            request_id=request_id,
-                        )
-                    raise AppError(
-                        "MCP_UPSTREAM",
-                        "Swiggy MCP returned an error. Try again.",
-                        502,
-                        retryable=True,
-                    ) from exc
-            raise AppError("MCP_UPSTREAM", "Swiggy MCP call failed.", 502, retryable=True)
-        finally:
-            if owns_session:
-                await self._close_active_session()
+                        raise refresh_exc from exc
+                    continue
+                for name, _ in calls:
+                    await self._log_call(
+                        user_id=user_id,
+                        tool=name,
+                        status="timeout" if exc.code == "MCP_TIMEOUT" else "error",
+                        latency_ms=elapsed,
+                        error_code=exc.code,
+                        request_id=request_id,
+                    )
+                raise
+            except Exception as exc:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                for name, _ in calls:
+                    await self._log_call(
+                        user_id=user_id,
+                        tool=name,
+                        status="error",
+                        latency_ms=elapsed,
+                        error_code="MCP_UPSTREAM",
+                        request_id=request_id,
+                    )
+                raise AppError(
+                    "MCP_UPSTREAM",
+                    "Swiggy MCP returned an error. Try again.",
+                    502,
+                    retryable=True,
+                ) from exc
+        raise AppError("MCP_UPSTREAM", "Swiggy MCP call failed.", 502, retryable=True)
 
     async def _call_tool(self, user_id: str, name: str, arguments: dict[str, Any]) -> Any:
         outputs = await self._call_tools(user_id, [(name, arguments)])
@@ -646,6 +686,7 @@ class SwiggyFoodProvider:
             )
         return out
 
+    @_uses_mcp_session
     async def addresses(self, user: Any) -> list[dict[str, Any]]:
         data = await self._call_tool(user.id, "get_addresses", {"page": 1, "pageSize": 10})
         return self._parse_addresses(data)
@@ -846,6 +887,70 @@ class SwiggyFoodProvider:
         item.update(variants)
         return item
 
+    async def _flush_quote_cart(self, user_id: str, *, after_failure: bool) -> None:
+        try:
+            await self._call_tool(user_id, "flush_food_cart", {})
+        except AppError as cleanup_error:
+            if not after_failure:
+                raise
+            logger.error("Could not clear the temporary Swiggy quote cart after a failed quote.")
+            raise AppError(
+                "SWIGGY_CART_CLEANUP_FAILED",
+                "Swiggy could not clear a temporary quote from your cart. Check your Swiggy cart before retrying.",
+                502,
+                retryable=True,
+            ) from cleanup_error
+
+    def _cart_has_quote(self, payload: dict[str, Any], item_id: str) -> bool:
+        pricing = payload.get("pricing")
+        items = payload.get("items")
+        if not isinstance(pricing, dict) or not isinstance(items, list):
+            return False
+        if self._rupees(pricing.get("to_pay")) is None or self._rupees(pricing.get("item_total")) is None:
+            return False
+        return any(
+            isinstance(raw, dict) and self._text(raw.get("menu_item_id")) == item_id
+            for raw in items
+        )
+
+    def _quoted_candidates(
+        self, candidates: list[MealCandidate], outputs: list[ToolOutput], max_price: int
+    ) -> list[MealCandidate]:
+        quoted: list[MealCandidate] = []
+        priced = 0
+        failures = 0
+        for candidate, output in zip(candidates, outputs, strict=False):
+            if output.error:
+                failures += 1
+                continue
+            payload = self._cart_payload(output.data)
+            pricing = payload.get("pricing")
+            if not isinstance(pricing, dict):
+                failures += 1
+                continue
+            to_pay = self._rupees(pricing.get("to_pay"))
+            item_total = self._rupees(pricing.get("item_total"))
+            if to_pay is None or item_total is None:
+                failures += 1
+                continue
+            priced += 1
+            if to_pay > max_price:
+                continue
+            candidate.price = item_total
+            candidate.estimated_to_pay = to_pay
+            candidate.raw["quoted_to_pay"] = to_pay
+            candidate.raw["cart_id"] = self._text(payload.get("cart_id"))
+            quoted.append(candidate)
+
+        if not quoted and priced == 0 and failures:
+            raise AppError(
+                "MCP_UPSTREAM",
+                "Swiggy didn't return cart totals for these meals. Try again.",
+                502,
+                retryable=True,
+            )
+        return quoted
+
     async def _quote_candidates(
         self, user: Any, address_id: str, candidates: list[MealCandidate], max_price: int
     ) -> list[MealCandidate]:
@@ -882,57 +987,20 @@ class SwiggyFoodProvider:
         ]
         try:
             outputs = await self._call_tools(user.id, calls, tolerant=True)
-        except AppError:
-            try:
-                await self._call_tool(user.id, "flush_food_cart", {})
-            except AppError as cleanup_error:
-                logger.error("Could not clear the temporary Swiggy quote cart after a failed quote.")
-                raise AppError(
-                    "SWIGGY_CART_CLEANUP_FAILED",
-                    "Swiggy could not clear a temporary quote from your cart. Check your Swiggy cart before retrying.",
-                    502,
-                    retryable=True,
-                ) from cleanup_error
+        except Exception:
+            await self._flush_quote_cart(user.id, after_failure=True)
+            raise
+        try:
+            quoted = self._quoted_candidates(candidates, outputs, max_price)
+        except Exception:
+            await self._flush_quote_cart(user.id, after_failure=True)
             raise
 
-        quoted: list[MealCandidate] = []
-        priced = 0
-        failures = 0
-        for candidate, output in zip(candidates, outputs, strict=False):
-            if output.error:
-                failures += 1
-                continue
-            payload = self._cart_payload(output.data)
-            pricing = payload.get("pricing")
-            if not isinstance(pricing, dict):
-                failures += 1
-                continue
-            to_pay = self._rupees(pricing.get("to_pay"))
-            item_total = self._rupees(pricing.get("item_total"))
-            if to_pay is None or item_total is None:
-                failures += 1
-                continue
-            priced += 1
-            if to_pay > max_price:
-                continue
-            candidate.price = item_total
-            candidate.estimated_to_pay = to_pay
-            candidate.raw["quoted_to_pay"] = to_pay
-            candidate.raw["cart_id"] = self._text(payload.get("cart_id"))
-            quoted.append(candidate)
-
-        if not quoted and priced == 0 and failures:
-            raise AppError(
-                "MCP_UPSTREAM",
-                "Swiggy didn't return cart totals for these meals. Try again.",
-                502,
-                retryable=True,
-            )
-
         # Leave the connected account with an empty cart: quotes must not look like a user cart.
-        await self._call_tool(user.id, "flush_food_cart", {})
+        await self._flush_quote_cart(user.id, after_failure=False)
         return quoted
 
+    @_uses_mcp_session
     async def search_meals(self, user: Any, query: MealQuery) -> list[MealCandidate]:
         address = await self._default_address(user)
         address_id = address["id"]
@@ -1058,6 +1126,7 @@ class SwiggyFoodProvider:
         return quoted
 
     # ------------------------------------------------------------------ cart / order
+    @_uses_mcp_session
     async def build_cart(self, user: Any, candidate: MealCandidate) -> Cart:
         address_id = self._text(candidate.raw.get("address_id"))
         if not address_id:
@@ -1083,7 +1152,7 @@ class SwiggyFoodProvider:
                 409,
             )
 
-        await self._call_tool(
+        update_data = await self._call_tool(
             user.id,
             "update_food_cart",
             {
@@ -1094,12 +1163,15 @@ class SwiggyFoodProvider:
                 "cutleryOptIn": False,
             },
         )
-        data = await self._call_tool(
-            user.id,
-            "get_food_cart",
-            {"addressId": address_id, "restaurantName": candidate.restaurant_name},
-        )
-        payload = self._cart_payload(data)
+        data = update_data
+        payload = self._cart_payload(update_data)
+        if not self._cart_has_quote(payload, candidate.item_id):
+            data = await self._call_tool(
+                user.id,
+                "get_food_cart",
+                {"addressId": address_id, "restaurantName": candidate.restaurant_name},
+            )
+            payload = self._cart_payload(data)
         pricing = payload.get("pricing")
         if not isinstance(pricing, dict):
             raise AppError(
@@ -1251,6 +1323,7 @@ class SwiggyFoodProvider:
             409,
         )
 
+    @_uses_mcp_session
     async def place_order(
         self, user: Any, cart: Cart, payment_method: str, reference: str
     ) -> PlacedOrder:
@@ -1319,6 +1392,7 @@ class SwiggyFoodProvider:
             },
         )
 
+    @_uses_mcp_session
     async def recover_order(
         self, user: Any, reference: str, cart: Cart | None = None
     ) -> PlacedOrder | None:
@@ -1360,6 +1434,7 @@ class SwiggyFoodProvider:
             )
         return None
 
+    @_uses_mcp_session
     async def order_status(self, user: Any, provider_order_id: str) -> dict[str, Any] | None:
         try:
             data = await self._call_tool(user.id, "track_food_order", {"orderId": provider_order_id})
